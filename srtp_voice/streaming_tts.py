@@ -4,13 +4,14 @@ import queue
 import tempfile
 import threading
 from time import monotonic
-import wave
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Protocol
 
-from .lip_sync import build_energy_lip_sync
+from .audio_io import read_wav_frames
+from .lip_sync import build_energy_lip_sync, generate_lip_sync_from_pcm16
+from .utils import require_int
 from .streaming import AudioChunk, TextChunk, is_speakable_text
 
 
@@ -57,8 +58,7 @@ class CancellableWavPlayer:
             if sounddevice is None:
                 self._stop_requested = True
                 return
-        if sounddevice is not None:
-            sounddevice.stop()
+        sounddevice.stop()
 
     def clear_stop_request(self) -> None:
         with self._lock:
@@ -90,38 +90,23 @@ def attributed_lip_sync(
 ) -> Dict[str, Any]:
     """Attach turn/chunk ownership to both the envelope and every frame."""
 
-    attributed = dict(lip_sync)
-    attributed["turn_id"] = turn_id
-    attributed["chunk_sequence"] = chunk_sequence
-    frames = []
-    for frame_sequence, frame in enumerate(lip_sync.get("frames", [])):
-        item = dict(frame)
-        item["turn_id"] = turn_id
-        item["chunk_sequence"] = chunk_sequence
-        item["sequence"] = frame_sequence
-        frames.append(item)
-    attributed["frames"] = frames
-    return attributed
+    owner = {"turn_id": turn_id, "chunk_sequence": chunk_sequence}
+    frames = [
+        {**frame, **owner, "sequence": index}
+        for index, frame in enumerate(lip_sync.get("frames", []))
+    ]
+    return {**lip_sync, **owner, "frames": frames}
 
 
 def _read_audio_chunk(path: Path, *, turn_id: str, sequence: int) -> AudioChunk:
-    with wave.open(str(path), "rb") as wav_file:
-        sample_width = wav_file.getsampwidth()
-        if sample_width != 2:
-            raise ValueError(
-                f"Streaming TTS requires 16-bit PCM WAV output, got {sample_width * 8}-bit"
-            )
-        channels = wav_file.getnchannels()
-        sample_rate = wav_file.getframerate()
-        pcm16 = wav_file.readframes(wav_file.getnframes())
+    params, pcm16 = read_wav_frames(path)
+    if params.sampwidth != 2:
+        raise ValueError(f"Streaming TTS requires 16-bit PCM WAV output, got {params.sampwidth * 8}-bit")
     if not pcm16:
         raise ValueError("Streaming TTS produced an empty WAV")
     return AudioChunk(
-        pcm16=pcm16,
-        sample_rate=sample_rate,
-        channels=channels,
-        turn_id=turn_id,
-        sequence_id=sequence,
+        pcm16=pcm16, sample_rate=params.framerate, channels=params.nchannels,
+        turn_id=turn_id, sequence_id=sequence,
     )
 
 
@@ -151,10 +136,7 @@ class IncrementalTTSPlayer:
         on_playback_finished: Callable[[SynthesizedSpeechChunk], None] | None = None,
         on_error: Callable[[StreamingTTSFailure], None] | None = None,
     ) -> None:
-        if isinstance(queue_maxsize, bool) or not isinstance(queue_maxsize, int):
-            raise TypeError("queue_maxsize must be an integer")
-        if queue_maxsize < 1:
-            raise ValueError("queue_maxsize must be at least 1")
+        require_int(queue_maxsize, "queue_maxsize", positive=True)
         self.synthesizer = synthesizer
         self.player = player or CancellableWavPlayer()
         self.playback_enabled = playback_enabled
@@ -369,23 +351,16 @@ class IncrementalTTSPlayer:
                 return
             self.synthesizer.synthesize(chunk.text, wav_path)
             if self._is_cancelled(chunk.turn_id) or self._close_event.is_set():
-                self._unlink(wav_path)
                 return
-            audio = _read_audio_chunk(
-                wav_path, turn_id=chunk.turn_id, sequence=chunk.sequence_id
-            )
-            lip_sync = attributed_lip_sync(
-                self.lip_sync_builder(wav_path),
-                turn_id=chunk.turn_id,
-                chunk_sequence=chunk.sequence_id,
-            )
+            audio = _read_audio_chunk(wav_path, turn_id=chunk.turn_id, sequence=chunk.sequence_id)
+            if self.lip_sync_builder is build_energy_lip_sync:
+                lips = generate_lip_sync_from_pcm16(audio.pcm16, audio.sample_rate, audio.channels)
+            else:
+                lips = self.lip_sync_builder(wav_path)
+            lip_sync = attributed_lip_sync(lips, turn_id=chunk.turn_id, chunk_sequence=chunk.sequence_id)
             result = SynthesizedSpeechChunk(
-                turn_id=chunk.turn_id,
-                sequence=chunk.sequence_id,
-                text=chunk.text,
-                audio=audio,
-                lip_sync=lip_sync,
-                wav_path=wav_path,
+                turn_id=chunk.turn_id, sequence=chunk.sequence_id, text=chunk.text,
+                audio=audio, lip_sync=lip_sync, wav_path=wav_path,
             )
             if self.on_audio_ready is not None:
                 self.on_audio_ready(result)
@@ -396,9 +371,6 @@ class IncrementalTTSPlayer:
                     return
                 except queue.Full:
                     continue
-            # Close arrived while waiting for the prepared slot: never leak the
-            # WAV this thread still owns, and free the synthesis slot.
-            self._unlink(wav_path)
         except Exception as exc:
             self._report_failure(chunk.turn_id, chunk.sequence_id, exc)
         finally:
@@ -421,19 +393,12 @@ class IncrementalTTSPlayer:
                 self._prepared.task_done()
 
     def _play(self, result: SynthesizedSpeechChunk) -> None:
-        if self._close_event.is_set() or self._is_cancelled(result.turn_id):
-            self._unlink(result.wav_path)
-            self._synthesis_slot.release()
-            return
-        if not self.playback_enabled:
-            self._unlink(result.wav_path)
-            self._synthesis_slot.release()
-            return
         with self._lock:
-            if self._close_event.is_set() or result.turn_id in self._cancelled_turns:
-                cancelled = True
-            else:
-                cancelled = False
+            cancelled = (
+                not self.playback_enabled or self._close_event.is_set()
+                or result.turn_id in self._cancelled_turns
+            )
+            if not cancelled:
                 self._active_turn_id = result.turn_id
         if cancelled:
             self._unlink(result.wav_path)
@@ -461,12 +426,14 @@ class IncrementalTTSPlayer:
                     self._player_stop_condition.wait()
                 if self._active_turn_id == result.turn_id:
                     self._active_turn_id = None
-                    clear_stop_request = getattr(
-                        self.player, "clear_stop_request", None
-                    )
-            if callable(clear_stop_request):
-                clear_stop_request()
-            self._unlink(result.wav_path)
+                    clear_stop_request = getattr(self.player, "clear_stop_request", None)
+            try:
+                if callable(clear_stop_request):
+                    clear_stop_request()
+            except Exception as exc:
+                self._report_failure(result.turn_id, result.sequence, exc)
+            finally:
+                self._unlink(result.wav_path)
 
     def _report_failure(self, turn_id: str, sequence: int, error: Exception) -> None:
         failure = StreamingTTSFailure(turn_id, sequence, error)

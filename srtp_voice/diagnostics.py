@@ -59,54 +59,28 @@ def _collect_device(sounddevice: Any, index: object, kind: str) -> dict[str, Any
 def _collect_audio_environment() -> dict[str, Any]:
     audio: dict[str, Any] = {}
 
-    try:
-        soundfile = importlib.import_module("soundfile")
-    except Exception as exc:
-        audio["soundfile"] = {
-            "status": "warning",
-            "available": False,
-            "version": None,
-            "error": _error_context(exc),
+    def probe(name):
+        try:
+            module = importlib.import_module(name)
+        except Exception as exc:
+            audio[name] = {
+                "status": "warning", "available": False, "version": None, "error": _error_context(exc),
+            }
+            return None
+        audio[name] = {
+            "status": "ok", "available": True,
+            "version": getattr(module, "__version__", "unknown"), "error": None,
         }
-    else:
-        audio["soundfile"] = {
-            "status": "ok",
-            "available": True,
-            "version": getattr(soundfile, "__version__", "unknown"),
-            "error": None,
-        }
+        return module
 
-    try:
-        sounddevice = importlib.import_module("sounddevice")
-    except Exception as exc:
-        context = _error_context(exc)
-        audio["sounddevice"] = {
-            "status": "warning",
-            "available": False,
-            "version": None,
-            "error": context,
-        }
-        audio["portaudio"] = {
-            "status": "warning",
-            "version": None,
-            "text": None,
-            "error": f"sounddevice unavailable: {context}",
-        }
-        audio["default_input"] = _warning_device(
-            f"sounddevice unavailable: {context}"
-        )
-        audio["default_output"] = _warning_device(
-            f"sounddevice unavailable: {context}"
-        )
+    probe("soundfile")
+    sounddevice = probe("sounddevice")
+    if sounddevice is None:
+        context = f"sounddevice unavailable: {audio['sounddevice']['error']}"
+        audio["portaudio"] = {"status": "warning", "version": None, "text": None, "error": context}
+        audio["default_input"] = _warning_device(context)
+        audio["default_output"] = _warning_device(context)
         return audio
-
-    audio["sounddevice"] = {
-        "status": "ok",
-        "available": True,
-        "version": getattr(sounddevice, "__version__", "unknown"),
-        "error": None,
-    }
-
     try:
         portaudio_version = sounddevice.get_portaudio_version()
         if isinstance(portaudio_version, tuple):
@@ -138,16 +112,8 @@ def _collect_audio_environment() -> dict[str, Any]:
         audio["default_input"] = _warning_device(context)
         audio["default_output"] = _warning_device(context)
     else:
-        audio["default_input"] = _collect_device(
-            sounddevice,
-            input_index,
-            "input",
-        )
-        audio["default_output"] = _collect_device(
-            sounddevice,
-            output_index,
-            "output",
-        )
+        audio["default_input"] = _collect_device(sounddevice, input_index, "input")
+        audio["default_output"] = _collect_device(sounddevice, output_index, "output")
 
     return audio
 

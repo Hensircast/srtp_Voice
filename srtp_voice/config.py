@@ -1,82 +1,60 @@
 from __future__ import annotations
 
-import math
 import os
 import platform
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .utils import _clamp
 
 try:
     from dotenv import load_dotenv
 except ImportError:  # pragma: no cover
     load_dotenv = None
 
+_TRUE = {"1", "true", "yes", "on"}
+
+
 
 def env_bool(name: str, default: bool = False) -> bool:
     value = os.getenv(name)
-    if value is None:
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    return default if value is None else value.strip().lower() in _TRUE
 
 
 def env_text(name: str, default: str | None = None) -> str | None:
+    return os.getenv(name, "").strip() or default
+
+
+def _strict_bool(name: str, default: bool, error: str) -> bool:
     value = os.getenv(name)
     if value is None:
         return default
-    stripped = value.strip()
-    return stripped if stripped else default
-
-
-def env_asr_partials_enabled() -> bool:
-    """Strict bool for STREAM_ASR_PARTIALS_ENABLED, default True.
-
-    Unlike :func:`env_bool`, an unparsable value is an error instead of being
-    silently treated as False, so a typo cannot quietly disable the previews.
-    """
-
-    value = os.getenv("STREAM_ASR_PARTIALS_ENABLED")
-    if value is None:
-        return True
     normalized = value.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
+    if normalized in _TRUE:
         return True
     if normalized in {"0", "false", "no", "off"}:
         return False
-    raise ValueError(
-        "STREAM_ASR_PARTIALS_ENABLED only accepts 1/true/yes/on or 0/false/no/off"
-    )
+    raise ValueError(f"{name} {error}")
+
+
+def env_asr_partials_enabled() -> bool:
+    return _strict_bool("STREAM_ASR_PARTIALS_ENABLED", True, "only accepts 1/true/yes/on or 0/false/no/off")
 
 
 def env_warmup_enabled() -> bool:
-    value = os.getenv("STREAM_TTS_WARMUP")
-    if value is not None and value.strip().lower() not in {
-        "1", "true", "yes", "on", "0", "false", "no", "off"
-    }:
-        raise ValueError("STREAM_TTS_WARMUP must be a boolean")
-    return env_bool("STREAM_TTS_WARMUP", False)
+    return _strict_bool("STREAM_TTS_WARMUP", False, "must be a boolean")
 
 
-def env_bounded_float(
-    name: str,
-    default: float,
-    minimum: float,
-    maximum: float,
-) -> float:
-    try:
-        value = float(os.getenv(name, str(default)))
-    except (TypeError, ValueError):
-        value = default
-    if not math.isfinite(value):
-        value = default
-    return max(minimum, min(maximum, value))
+def _optional_path(name: str) -> Path | None:
+    value = env_text(name)
+    return Path(value) if value else None
 
 
-def env_bounded_int(
-    name: str,
-    default: int,
-    minimum: int,
-    maximum: int,
-) -> int:
+def env_bounded_float(name: str, default: float, minimum: float, maximum: float) -> float:
+    return _clamp(os.getenv(name, str(default)), minimum, maximum, default)
+
+
+def env_bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
     try:
         value = int(os.getenv(name, str(default)))
     except (TypeError, ValueError):
@@ -250,10 +228,10 @@ class AppConfig:
                 env_text("TTS_PIPER_EXE", str(default_piper_executable()))
             ),
             tts_piper_model=Path(env_text("TTS_PIPER_MODEL", "models/piper/zh_CN-huayan-medium/model.onnx")),
-            tts_piper_config=Path(value) if (value := env_text("TTS_PIPER_CONFIG")) else None,
+            tts_piper_config=_optional_path("TTS_PIPER_CONFIG"),
             tts_piper_timeout_seconds=max(1, int(os.getenv("TTS_PIPER_TIMEOUT_SECONDS", "60"))),
             tts_piper_extra_args=env_text("TTS_PIPER_EXTRA_ARGS"),
-            tts_piper_espeak_data=Path(value) if (value := env_text("TTS_PIPER_ESPEAK_DATA")) else None,
+            tts_piper_espeak_data=_optional_path("TTS_PIPER_ESPEAK_DATA"),
             tts_piper_use_json_input=env_bool("TTS_PIPER_USE_JSON_INPUT", False),
             tts_piper_persistent=env_bool("TTS_PIPER_PERSISTENT", True),
             asr_backend=os.getenv("ASR_BACKEND", "mock"),
@@ -268,18 +246,10 @@ class AppConfig:
             asr_condition_on_previous_text=env_bool("ASR_CONDITION_ON_PREVIOUS_TEXT", False),
             stream_asr_in_memory=env_bool("STREAM_ASR_IN_MEMORY", True),
             stream_llm_reuse_http=env_bool("STREAM_LLM_REUSE_HTTP", True),
-            stream_audio_queue_size=env_bounded_int(
-                "STREAM_AUDIO_QUEUE_SIZE", 32, 1, 4096
-            ),
-            stream_tts_queue_size=env_bounded_int(
-                "STREAM_TTS_QUEUE_SIZE", 4, 1, 256
-            ),
-            stream_sentence_min_chars=env_bounded_int(
-                "STREAM_SENTENCE_MIN_CHARS", 12, 1, 1000
-            ),
-            stream_sentence_max_chars=env_bounded_int(
-                "STREAM_SENTENCE_MAX_CHARS", 80, 1, 10000
-            ),
+            stream_audio_queue_size=env_bounded_int("STREAM_AUDIO_QUEUE_SIZE", 32, 1, 4096),
+            stream_tts_queue_size=env_bounded_int("STREAM_TTS_QUEUE_SIZE", 4, 1, 256),
+            stream_sentence_min_chars=env_bounded_int("STREAM_SENTENCE_MIN_CHARS", 12, 1, 1000),
+            stream_sentence_max_chars=env_bounded_int("STREAM_SENTENCE_MAX_CHARS", 80, 1, 10000),
             stream_sentence_max_wait_seconds=env_bounded_float(
                 "STREAM_SENTENCE_MAX_WAIT_SECONDS", 0.8, 0.01, 60.0
             ),
@@ -291,26 +261,16 @@ class AppConfig:
             stream_asr_partials_enabled=env_asr_partials_enabled(),
             stream_barge_in_enabled=env_bool("STREAM_BARGE_IN_ENABLED", False),
             ser_backend=env_text("SER_BACKEND", "heuristic"),
-            ser_model=Path(value) if (value := env_text("SER_MODEL")) else None,
+            ser_model=_optional_path("SER_MODEL"),
             ser_device=env_text("SER_DEVICE", "cpu"),
             ser_language=env_text("SER_LANGUAGE", "zh"),
             ser_fallback_to_heuristic=env_bool("SER_FALLBACK_TO_HEURISTIC", True),
-            emotion_smooth_alpha=env_bounded_float(
-                "EMOTION_SMOOTH_ALPHA",
-                0.35,
-                0.0,
-                1.0,
-            ),
+            emotion_smooth_alpha=env_bounded_float("EMOTION_SMOOTH_ALPHA", 0.35, 0.0, 1.0),
             emotion_decay_half_life_seconds=env_bounded_float(
                 "EMOTION_DECAY_HALF_LIFE_SECONDS",
                 120.0,
                 1.0,
                 86400.0,
             ),
-            emotion_max_step=env_bounded_float(
-                "EMOTION_MAX_STEP",
-                0.25,
-                0.001,
-                2.0,
-            ),
+            emotion_max_step=env_bounded_float("EMOTION_MAX_STEP", 0.25, 0.001, 2.0),
         )

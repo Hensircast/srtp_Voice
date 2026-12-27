@@ -3,9 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import os
+import os  # Re-exported for callers that patch os.access on this module.
 import shutil
-import shlex
 import struct
 import subprocess
 import tempfile
@@ -15,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from .config import AppConfig, is_windows_platform
-from .piper_session import PiperSessionFactory
+from .piper_session import FORBIDDEN_OUTPUT_ARGS, PiperSessionFactory, _piper_command
 
 # Fixed public warmup sentence: it is never counted as an answer, never played
 # and never stored in memory or the turn pipeline.
@@ -23,16 +22,7 @@ WARMUP_SENTENCE = "准备好了。"
 
 
 class TTSAdapter:
-    _PIPER_FORBIDDEN_OUTPUT_ARGS = {
-        "--output_file",
-        "--output-file",
-        "-f",
-        "--output_dir",
-        "--output-dir",
-        "-d",
-        "--output_raw",
-        "--output-raw",
-    }
+    _PIPER_FORBIDDEN_OUTPUT_ARGS = FORBIDDEN_OUTPUT_ARGS
 
     def __init__(self, cfg: AppConfig):
         self.cfg = cfg
@@ -42,23 +32,17 @@ class TTSAdapter:
     def synthesize(self, text: str, out_wav: Path) -> None:
         out_wav.parent.mkdir(parents=True, exist_ok=True)
 
-        if self.cfg.tts_backend == "mock":
+        backend = self.cfg.tts_backend
+        if backend == "mock":
             self._mock_tts(text, out_wav)
-            return
-
-        if self.cfg.tts_backend == "edge_tts":
+        elif backend == "edge_tts":
             self._edge_tts_to_wav(text, out_wav)
-            return
-
-        if self.cfg.tts_backend == "piper":
+        elif backend == "piper":
             session = self._streaming_session
-            if session is not None:
-                session.synthesize(text, out_wav)
-                return
-            self._piper_tts(text, out_wav)
-            return
-
-        raise ValueError(f"Unknown TTS_BACKEND: {self.cfg.tts_backend}")
+            synthesize = session.synthesize if session is not None else self._piper_tts
+            synthesize(text, out_wav)
+        else:
+            raise ValueError(f"Unknown TTS_BACKEND: {backend}")
 
     def for_streaming(self) -> "TTSAdapter":
         """Return an independent streaming adapter; self stays one-shot.
@@ -198,15 +182,8 @@ class TTSAdapter:
 
         exe = self.cfg.tts_piper_exe
         model = self.cfg.tts_piper_model
-        if not exe.is_file():
-            raise FileNotFoundError(f"piper executable not found: {exe}")
-        if not is_windows_platform() and not os.access(exe, os.X_OK):
-            raise RuntimeError(
-                "piper executable is not executable on this platform. "
-                f"exe={exe}. Grant execute permission with: chmod +x {exe}"
-            )
-        if not model.is_file():
-            raise FileNotFoundError(f"piper model not found: {model}")
+        json_input = self.cfg.tts_piper_use_json_input
+        cmd = _piper_command(self.cfg, json_input, windows=is_windows_platform(), output=out_wav)
 
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         if out_wav.exists():
@@ -215,38 +192,8 @@ class TTSAdapter:
             except OSError as exc:
                 raise RuntimeError(f"piper TTS cannot remove stale output WAV before synthesis: {out_wav}") from exc
 
-        cmd = [
-            str(exe),
-            "--model", str(model),
-            "--output_file", str(out_wav),
-        ]
-
-        config = self.cfg.tts_piper_config
-        if config is None:
-            auto_config = Path(str(model) + ".json")
-            if auto_config.is_file():
-                config = auto_config
-        if config is not None:
-            cmd.extend(["--config", str(config)])
-
-        if self.cfg.tts_piper_espeak_data is not None:
-            cmd.extend(["--espeak_data", str(self.cfg.tts_piper_espeak_data)])
-
-        if self.cfg.tts_piper_use_json_input:
-            cmd.append("--json-input")
-            stdin_data = (json.dumps({"text": clean_text}, ensure_ascii=False) + "\n").encode("utf-8")
-        else:
-            stdin_data = (clean_text + "\n").encode("utf-8")
-
-        if self.cfg.tts_piper_extra_args:
-            extra_args = shlex.split(self.cfg.tts_piper_extra_args)
-            forbidden = [arg for arg in extra_args if arg in self._PIPER_FORBIDDEN_OUTPUT_ARGS]
-            if forbidden:
-                raise ValueError(
-                    "TTS_PIPER_EXTRA_ARGS must not contain Piper output path controls "
-                    f"{forbidden}; output path is managed by TTSAdapter."
-                )
-            cmd.extend(extra_args)
+        line = json.dumps({"text": clean_text}, ensure_ascii=False) if json_input else clean_text
+        stdin_data = (line + "\n").encode("utf-8")
 
         try:
             result = subprocess.run(

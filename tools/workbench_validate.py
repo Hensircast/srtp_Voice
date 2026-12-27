@@ -102,9 +102,7 @@ def _validated_max_failures(max_failures: int | None) -> int | None:
 
     if max_failures is None:
         return None
-    if isinstance(max_failures, bool) or not isinstance(max_failures, int):
-        raise ValidationError("max_failures must be a positive integer or None")
-    if max_failures <= 0:
+    if isinstance(max_failures, bool) or not isinstance(max_failures, int) or max_failures <= 0:
         raise ValidationError("max_failures must be a positive integer or None")
     return max_failures
 
@@ -161,20 +159,13 @@ def run_plan(
         try:
             completed = execute(list(argv), cwd=str(workdir), shell=False)
         except KeyboardInterrupt:
-            results.append(
-                CommandResult(argv=list(argv), returncode=130, status="KeyboardInterrupt:interrupted")
-            )
-            break
+            code, status = 130, "KeyboardInterrupt:interrupted"
         except OSError as exc:
-            name = type(exc).__name__
-            results.append(
-                CommandResult(argv=list(argv), returncode=1, status=f"{name}:process_start")
-            )
-            break
-        code = int(completed.returncode)
-        results.append(
-            CommandResult(argv=list(argv), returncode=code, status="ok" if code == 0 else "failed")
-        )
+            code, status = 1, f"{type(exc).__name__}:process_start"
+        else:
+            code = int(completed.returncode)
+            status = "ok" if code == 0 else "failed"
+        results.append(CommandResult(argv=list(argv), returncode=code, status=status))
         if code != 0:
             break
     return results
@@ -207,13 +198,8 @@ def run_validation(
             ],
         )
     results = run_plan(plan, cwd=root, runner=runner)
-    failed = [item for item in results if item.returncode != 0]
-    return ValidationOutcome(
-        profile=profile,
-        status="failed" if failed else "ok",
-        commands=results,
-        notes=[],
-    )
+    status = "failed" if any(item.returncode for item in results) else "ok"
+    return ValidationOutcome(profile=profile, status=status, commands=results)
 
 
 def exit_code_for(outcome: ValidationOutcome) -> int:

@@ -10,15 +10,18 @@ root and never leaks absolute user paths into its output.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
 from pathlib import Path
-from typing import Sequence
+from tempfile import NamedTemporaryFile
+from typing import Any, Mapping, Sequence
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_ROOT.parent
 
+SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _WINDOWS_ABSOLUTE = re.compile(r"[A-Za-z]:[\\/][^\s\"']*")
 _POSIX_ABSOLUTE = re.compile(
     r"(?<![\w.])/(?:home|Users|root|tmp|var|opt|mnt|private|etc)/[^\s\"']*"
@@ -27,6 +30,20 @@ _POSIX_ABSOLUTE = re.compile(
 
 class PathEscapeError(ValueError):
     """Raised when a path would leave the project root."""
+
+
+def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    """Publish a complete state or ledger file using an exclusive sibling."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(dict(payload), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    handle = NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False)
+    temporary = Path(handle.name)
+    try:
+        with handle:
+            handle.write(data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def resolve_project_path(value: str | os.PathLike[str], *, root: Path | None = None) -> Path:

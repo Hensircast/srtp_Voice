@@ -4,17 +4,7 @@ import math
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Mapping
 
-
-def _finite_float(value: object, default: float = 0.0) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    return number if math.isfinite(number) else default
-
-
-def _clamp01(value: object, default: float = 0.0) -> float:
-    return max(0.0, min(1.0, _finite_float(value, default)))
+from .utils import _clamp01, _finite_float
 
 
 def _numeric_features(features: Mapping[str, object] | None) -> Dict[str, float]:
@@ -22,7 +12,7 @@ def _numeric_features(features: Mapping[str, object] | None) -> Dict[str, float]
     for key, value in (features or {}).items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
-        number = float(value)
+        number = _finite_float(value, math.nan)
         if math.isfinite(number):
             cleaned[str(key)] = number
     return cleaned

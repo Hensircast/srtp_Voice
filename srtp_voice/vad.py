@@ -5,7 +5,19 @@ import struct
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List
+from typing import List, Sequence
+
+PCM16_SCALE = 32768.0
+
+
+def pcm16_rms(samples: Sequence[int]) -> float:
+    if not samples:
+        return 0.0
+    return math.sqrt(sum(s * s for s in samples) / len(samples)) / PCM16_SCALE
+
+
+def frame_rms(frame: bytes) -> float:
+    return pcm16_rms(struct.unpack(f"<{len(frame) // 2}h", frame))
 
 
 @dataclass
@@ -19,15 +31,9 @@ class EnergyVAD:
         self.threshold = threshold
 
     def predict(self, pcm16_frame: bytes) -> VADResult:
-        if not pcm16_frame:
+        if len(pcm16_frame) < 2:
             return VADResult(False, 0.0)
-
-        count = len(pcm16_frame) // 2
-        if count <= 0:
-            return VADResult(False, 0.0)
-
-        samples = struct.unpack("<" + "h" * count, pcm16_frame)
-        rms = math.sqrt(sum(s * s for s in samples) / count) / 32768.0
+        rms = frame_rms(pcm16_frame)
         return VADResult(is_speech=rms >= self.threshold, rms=rms)
 
 
@@ -80,23 +86,17 @@ def record_until_silence(
             frame = bytes(data)
             result = vad.predict(frame)
 
-            if result.is_speech:
-                speech_frames += 1
-                silence_frames = 0
-                if not started and speech_frames >= min_speech_frames:
-                    started = True
-                    print("[VAD] 检测到语音，开始录音")
-                if started:
-                    recorded.append(frame)
-            else:
-                if started:
-                    recorded.append(frame)
-                    silence_frames += 1
-                    if silence_frames >= silence_frames_needed:
-                        print("[VAD] 检测到静音，结束录音")
-                        break
-                else:
-                    speech_frames = 0
+            if not started:
+                speech_frames = speech_frames + 1 if result.is_speech else 0
+                if speech_frames < min_speech_frames:
+                    continue
+                started = True
+                print("[VAD] 检测到语音，开始录音")
+            recorded.append(frame)
+            silence_frames = 0 if result.is_speech else silence_frames + 1
+            if silence_frames >= silence_frames_needed:
+                print("[VAD] 检测到静音，结束录音")
+                break
 
     if not recorded:
         raise RuntimeError("VAD 未检测到有效语音，请降低 VAD_THRESHOLD 或检查麦克风")

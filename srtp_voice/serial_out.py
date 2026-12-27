@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict
 
+from .utils import save_json
+
 
 def build_serial_packet(action: Dict[str, Any], lip_sync: Dict[str, Any]) -> Dict[str, Any]:
     return {
@@ -18,11 +20,7 @@ def build_serial_packet(action: Dict[str, Any], lip_sync: Dict[str, Any]) -> Dic
 
 
 def save_serial_packet(packet: Dict[str, Any], output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        json.dumps(packet, ensure_ascii=False, indent=2, allow_nan=False),
-        encoding="utf-8",
-    )
+    save_json(output_path, packet)
 
 
 def send_serial_packet(packet: Dict[str, Any], port: str, baudrate: int = 115200) -> bool:

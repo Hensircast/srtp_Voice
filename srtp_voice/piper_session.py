@@ -22,22 +22,14 @@ import wave
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Callable, Sequence
 
 from .config import AppConfig, is_windows_platform
 
-FORBIDDEN_OUTPUT_ARGS = frozenset(
-    {
-        "--output_file",
-        "--output-file",
-        "-f",
-        "--output_dir",
-        "--output-dir",
-        "-d",
-        "--output_raw",
-        "--output-raw",
-    }
-)
+FORBIDDEN_OUTPUT_ARGS = frozenset({
+    "--output_file", "--output-file", "-f", "--output_dir", "--output-dir", "-d",
+    "--output_raw", "--output-raw",
+})
 
 STDERR_TAIL_LINES = 40
 STDERR_LINE_MAX_CHARS = 500
@@ -98,6 +90,12 @@ def build_piper_command(
     exercised on Windows, where a ``.cmd`` shim cannot carry stdio reliably.
     """
 
+    return _piper_command(cfg, json_input, command_prefix, windows=is_windows_platform())
+
+
+def _piper_command(cfg, json_input, command_prefix=(), *, windows, output=None):
+    """Validate before touching an existing WAV. Only one-shot mode owns an output flag."""
+    persistent = output is None
     exe = cfg.tts_piper_exe
     model = cfg.tts_piper_model
     prefix = [str(part) for part in (command_prefix or ())]
@@ -106,8 +104,9 @@ def build_piper_command(
             raise FileNotFoundError(f"piper launcher not found: {prefix[0]}")
     elif not exe.is_file():
         raise FileNotFoundError(f"piper executable not found: {exe}")
-    if not prefix and not is_windows_platform() and not _is_executable(exe):
-        raise PiperSessionError(
+    if not prefix and not windows and not _is_executable(exe):
+        error = PiperSessionError if persistent else RuntimeError
+        raise error(
             "piper executable is not executable on this platform. "
             f"exe={exe}. Grant execute permission with: chmod +x {exe}"
         )
@@ -115,6 +114,8 @@ def build_piper_command(
         raise FileNotFoundError(f"piper model not found: {model}")
 
     cmd = [*(prefix or [str(exe)]), "--model", str(model)]
+    if not persistent:
+        cmd.extend(["--output_file", str(output)])
     config = cfg.tts_piper_config
     if config is None:
         auto_config = Path(str(model) + ".json")
@@ -130,11 +131,16 @@ def build_piper_command(
         import shlex
 
         extra_args = shlex.split(cfg.tts_piper_extra_args)
-        forbidden = sorted(set(extra_args) & FORBIDDEN_OUTPUT_ARGS)
+        flags = (arg.partition("=")[0] for arg in extra_args)
+        forbidden = [flag for flag in flags if flag in FORBIDDEN_OUTPUT_ARGS]
         if forbidden:
-            raise PiperSessionError(
+            if persistent:
+                forbidden = sorted(set(forbidden))
+            owner = "the session" if persistent else "TTSAdapter"
+            error = PiperSessionError if persistent else ValueError
+            raise error(
                 "TTS_PIPER_EXTRA_ARGS must not contain Piper output path controls "
-                f"{forbidden}; output path is managed by the session."
+                f"{forbidden}; output path is managed by {owner}."
             )
         cmd.extend(extra_args)
     return cmd
@@ -201,18 +207,18 @@ class PersistentPiperSession:
         except OSError as exc:
             self._process = None
             raise PiperSessionError(f"piper session failed to start: {type(exc).__name__}") from exc
-        self._thread = threading.Thread(
-            target=self._read_stdout, args=(self._process,),
-            name="srtp-piper-stdout", daemon=True
-        )
-        self._stderr_thread = threading.Thread(
-            target=self._read_stderr, args=(self._process,),
-            name="srtp-piper-stderr", daemon=True
-        )
         try:
+            self._thread = threading.Thread(
+                target=self._read_stdout, args=(self._process,),
+                name="srtp-piper-stdout", daemon=True
+            )
+            self._stderr_thread = threading.Thread(
+                target=self._read_stderr, args=(self._process,),
+                name="srtp-piper-stderr", daemon=True
+            )
             self._thread.start()
             self._stderr_thread.start()
-        except Exception:
+        except BaseException:
             self._teardown()
             raise
 

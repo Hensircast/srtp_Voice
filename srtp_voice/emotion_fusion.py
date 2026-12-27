@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from typing import Final
 
 from .types import (
@@ -9,21 +8,11 @@ from .types import (
     FusedEmotionResult,
     ProsodyFeatures,
 )
+from .utils import _clamp01
 
-
-KNOWN_EMOTION_LABELS: Final[frozenset[str]] = frozenset(
-    {
-        "neutral",
-        "happy",
-        "sad",
-        "angry",
-        "fear",
-        "surprise",
-        "disgust",
-        "tired",
-        "excited",
-    }
-)
+KNOWN_EMOTION_LABELS: Final[frozenset[str]] = frozenset({
+    "neutral", "happy", "sad", "angry", "fear", "surprise", "disgust", "tired", "excited",
+})
 
 ENERGY_REFERENCE_RMS: Final[float] = 0.12
 PEAK_REFERENCE_RMS: Final[float] = 0.30
@@ -58,16 +47,6 @@ LOW_ACTIVITY_RATIO: Final[float] = 0.45
 HIGH_ENERGY_RMS: Final[float] = 0.070
 HIGH_ENERGY_VARIATION: Final[float] = 0.18
 HIGH_ACTIVITY_RATIO: Final[float] = 0.40
-
-
-def _clamp01(value: object) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(number):
-        return 0.0
-    return max(0.0, min(1.0, number))
 
 
 def _normalized_label(value: object) -> str:
@@ -170,98 +149,36 @@ def fuse_emotion(
     normalized_source = str(source).strip().lower() or "heuristic"
     discrete_label = _normalized_label(base_emotion.label)
 
+    has_label = discrete_label != "unknown"
+    sensevoice_label = normalized_source == "sensevoice" and has_label
     if prosody is None:
-        has_discrete_label = discrete_label != "unknown"
-        has_sensevoice_label = (
-            normalized_source == "sensevoice" and has_discrete_label
-        )
-        final_label = discrete_label if has_discrete_label else "neutral"
-        intensity = (
-            NO_PROSODY_ADAPTER_INTENSITY if has_sensevoice_label else 0.0
-        )
-        final_confidence = (
-            NO_PROSODY_LABEL_EVIDENCE if has_sensevoice_label else 0.0
-        )
-        emotion = EmotionResult(
-            label=final_label,
-            intensity=intensity,
-            confidence=final_confidence,
-            features={
-                "prosody_available": 0.0,
-                "fusion_signal_quality": 0.0,
-                "fusion_evidence_strength": final_confidence,
-                "fusion_is_fallback": 1.0 if is_fallback else 0.0,
-            },
-        )
-        evidence = [
-            EmotionEvidence(
-                source=normalized_source,
-                label=discrete_label,
-                intensity=intensity,
-                confidence=final_confidence,
-                features={
-                    "discrete_label_available": has_discrete_label,
-                    "signal_quality": 0.0,
-                    "prosody_available": False,
-                },
-                is_fallback=is_fallback,
-                timestamp_ms=timestamp_ms,
-            ),
-            EmotionEvidence(
-                source="prosody",
-                label="unknown",
-                intensity=0.0,
-                confidence=0.0,
-                features={"available": False},
-                is_fallback=is_fallback,
-                timestamp_ms=timestamp_ms,
-            ),
-        ]
-        return FusedEmotionResult(emotion=emotion, evidence=evidence)
-
-    prosody_label = classify_unknown_prosody(prosody)
-    intensity = prosody_intensity(prosody)
-    signal_quality = prosody_signal_quality(prosody)
-
-    if normalized_source == "sensevoice" and discrete_label != "unknown":
-        final_label = discrete_label
-    elif discrete_label != "unknown" and normalized_source not in {
-        "heuristic",
-        "fallback",
-    }:
-        final_label = discrete_label
+        final_label = discrete_label if has_label else "neutral"
+        intensity = NO_PROSODY_ADAPTER_INTENSITY if sensevoice_label else 0.0
+        primary_strength = NO_PROSODY_LABEL_EVIDENCE if sensevoice_label else 0.0
+        final_confidence = primary_strength
+        prosody_label = "unknown"
+        signal_quality = prosody_strength = 0.0
+        numeric_features = {}
     else:
-        final_label = prosody_label
+        prosody_label = classify_unknown_prosody(prosody)
+        intensity = prosody_intensity(prosody)
+        signal_quality = prosody_signal_quality(prosody)
+        use_label = has_label and normalized_source not in {"heuristic", "fallback"}
+        final_label = discrete_label if use_label else prosody_label
+        primary_strength = _primary_evidence_strength(normalized_source, discrete_label, signal_quality)
+        prosody_strength = _clamp01(
+            HEURISTIC_EVIDENCE_BASE + signal_quality * HEURISTIC_QUALITY_WEIGHT
+        )
+        final_confidence = primary_strength if sensevoice_label else min(primary_strength, prosody_strength)
+        numeric_features = prosody.numeric_dict()
 
-    primary_strength = _primary_evidence_strength(
-        normalized_source,
-        discrete_label,
-        signal_quality,
-    )
-    prosody_strength = _clamp01(
-        HEURISTIC_EVIDENCE_BASE + signal_quality * HEURISTIC_QUALITY_WEIGHT
-    )
-    final_confidence = (
-        primary_strength
-        if normalized_source == "sensevoice" and discrete_label != "unknown"
-        else min(primary_strength, prosody_strength)
-    )
-
-    numeric_features = prosody.numeric_dict()
-    numeric_features.update(
-        {
-            "prosody_available": 1.0,
-            "fusion_signal_quality": signal_quality,
-            "fusion_evidence_strength": final_confidence,
-            "fusion_is_fallback": 1.0 if is_fallback else 0.0,
-        }
-    )
-    emotion = EmotionResult(
-        label=final_label,
-        intensity=intensity,
-        confidence=final_confidence,
-        features=numeric_features,
-    )
+    numeric_features.update({
+        "prosody_available": float(prosody is not None),
+        "fusion_signal_quality": signal_quality,
+        "fusion_evidence_strength": final_confidence,
+        "fusion_is_fallback": 1.0 if is_fallback else 0.0,
+    })
+    emotion = EmotionResult(final_label, intensity, final_confidence, numeric_features)
     evidence = [
         EmotionEvidence(
             source=normalized_source,
@@ -269,9 +186,9 @@ def fuse_emotion(
             intensity=intensity,
             confidence=primary_strength,
             features={
-                "discrete_label_available": discrete_label != "unknown",
+                "discrete_label_available": has_label,
                 "signal_quality": signal_quality,
-                "prosody_available": True,
+                "prosody_available": prosody is not None,
             },
             is_fallback=is_fallback,
             timestamp_ms=timestamp_ms,
@@ -279,9 +196,9 @@ def fuse_emotion(
         EmotionEvidence(
             source="prosody",
             label=prosody_label,
-            intensity=intensity,
+            intensity=intensity if prosody is not None else 0.0,
             confidence=prosody_strength,
-            features=prosody.to_dict(),
+            features=prosody.to_dict() if prosody is not None else {"available": False},
             is_fallback=is_fallback,
             timestamp_ms=timestamp_ms,
         ),

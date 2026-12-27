@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import List
 
 from .config import AppConfig
-from .vad import EnergyVAD
+from .vad import EnergyVAD, frame_rms, save_pcm16_wav
 
 
 class NoSpeechDetectedError(RuntimeError):
@@ -28,13 +28,7 @@ def _validate_vad_timing(cfg: AppConfig) -> None:
 
 
 def _rms_pcm16(frame: bytes) -> float:
-    if not frame:
-        return 0.0
-    count = len(frame) // 2
-    if count <= 0:
-        return 0.0
-    samples = struct.unpack("<" + "h" * count, frame[:count * 2])
-    return math.sqrt(sum(sample * sample for sample in samples) / count) / 32768.0
+    return frame_rms(frame[:len(frame) // 2 * 2]) if frame else 0.0
 
 
 def _quantile(values: List[float], ratio: float) -> float:
@@ -47,24 +41,15 @@ def _quantile(values: List[float], ratio: float) -> float:
 
 def make_dummy_wav(path: Path, seconds: float = 1.0, sample_rate: int = 16000) -> None:
     """Generate a short placeholder WAV for console mode."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    n = int(seconds * sample_rate)
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        for i in range(n):
-            sample = int(1200 * math.sin(2 * math.pi * 440 * i / sample_rate))
-            wf.writeframes(struct.pack("<h", sample))
+    pcm = bytearray()
+    for i in range(int(seconds * sample_rate)):
+        sample = int(1200 * math.sin(2 * math.pi * 440 * i / sample_rate))
+        pcm.extend(struct.pack("<h", sample))
+    write_pcm16_wav(path, pcm, sample_rate)
 
 
 def write_pcm16_wav(path: Path, pcm: bytes, sample_rate: int = 16000) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm)
+    save_pcm16_wav(path, [pcm], sample_rate)
 
 
 def record_from_mic(path: Path, seconds: float, sample_rate: int = 16000) -> None:
@@ -101,7 +86,8 @@ def record_until_silence(path: Path, cfg: AppConfig) -> None:
     pre_roll_frames = max(0, int(cfg.pre_roll_ms / cfg.frame_ms))
     calibration_frames = max(0, int(cfg.vad_calibration_ms / cfg.frame_ms))
 
-    pre_roll: deque[bytes] = deque(maxlen=pre_roll_frames)
+    # Keep the trigger frame itself, even with zero pre-roll.
+    pre_roll: deque[bytes] = deque(maxlen=max(1, pre_roll_frames))
     recorded: List[bytes] = []
     speech_frames = 0
     silence_frames = 0
@@ -155,27 +141,15 @@ def record_until_silence(path: Path, cfg: AppConfig) -> None:
 
             if not started:
                 pre_roll.append(frame)
-                if result.is_speech:
-                    speech_frames += 1
-                    silence_frames = 0
-                    if speech_frames >= min_speech_frames:
-                        started = True
-                        recorded.extend(list(pre_roll))
-                        silence_frames = 0
-                        print(
-                            "      VAD 触发，开始缓存语音："
-                            f"rms={result.rms:.3f}, speech_frames={speech_frames}"
-                        )
-                else:
-                    speech_frames = max(0, speech_frames - 1)
-                    silence_frames = 0
+                speech_frames = speech_frames + 1 if result.is_speech else max(0, speech_frames - 1)
+                if speech_frames >= min_speech_frames:
+                    started = True
+                    recorded.extend(pre_roll)
+                    print(f"      VAD 触发，开始缓存语音：rms={result.rms:.3f}, speech_frames={speech_frames}")
                 continue
 
             recorded.append(frame)
-            if result.is_speech:
-                silence_frames = 0
-            else:
-                silence_frames += 1
+            silence_frames = 0 if result.is_speech else silence_frames + 1
 
             if silence_frames >= silence_frames_needed:
                 print("      检测到静音，结束录音。")
@@ -204,22 +178,19 @@ def play_wav(path: Path) -> None:
     sd.wait()
 
 
-def read_wav_pcm16_mono(path: Path) -> tuple[int, List[int]]:
-    """Read a WAV file and return sample rate plus mono int16 samples when possible."""
+def read_wav_frames(path: Path) -> tuple[wave._wave_params, bytes]:
     with wave.open(str(path), "rb") as wf:
-        channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        sample_rate = wf.getframerate()
-        raw = wf.readframes(wf.getnframes())
+        return wf.getparams(), wf.readframes(wf.getnframes())
 
-    if sampwidth != 2:
-        return sample_rate, []
 
-    values = list(struct.unpack("<" + "h" * (len(raw) // 2), raw))
+def pcm16_mono(raw: bytes, channels: int, *, quantize=int) -> list[int]:
+    """Audio and lips truncate toward zero. Prosody historically rounds instead."""
+    values = struct.unpack(f"<{len(raw) // 2}h", raw)
     if channels == 1:
-        return sample_rate, values
+        return list(values)
+    return [quantize(sum(values[i:i + channels]) / channels) for i in range(0, len(values), channels)]
 
-    mono = []
-    for i in range(0, len(values), channels):
-        mono.append(int(sum(values[i:i + channels]) / channels))
-    return sample_rate, mono
+
+def read_wav_pcm16_mono(path: Path) -> tuple[int, List[int]]:
+    params, raw = read_wav_frames(path)
+    return params.framerate, pcm16_mono(raw, params.nchannels) if params.sampwidth == 2 else []

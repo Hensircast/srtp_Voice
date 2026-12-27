@@ -76,14 +76,12 @@ _EXCEPTION_CATEGORIES = {
     "OSError": "io_error",
     "ValueError": "invalid_value",
     "TypeError": "invalid_type",
-    "json.JSONDecodeError": "invalid_payload",
+    "JSONDecodeError": "invalid_payload",
 }
 
 ERROR = "error"
 WARNING = "warning"
 OK = "ok"
-
-_MAX_METADATA_BYTES = 1_000_000_000
 
 
 class DoctorError(ValueError):
@@ -104,30 +102,13 @@ def safe_exception(exc: BaseException) -> str:
 
 def check_python(version_info: Sequence[int]) -> dict[str, Any]:
     major, minor = int(version_info[0]), int(version_info[1])
-    version = f"{major}.{minor}"
-    if (major, minor) < MIN_PYTHON:
-        return {
-            "status": ERROR,
-            "version": version,
-            "supported": False,
-            "reason": "below_minimum",
-            "minimum": "3.11",
-        }
-    if (major, minor) > TESTED_MAX_PYTHON:
-        return {
-            "status": WARNING,
-            "version": version,
-            "supported": True,
-            "reason": "newer_than_tested",
-            "tested_max": "3.13",
-        }
-    return {
-        "status": OK,
-        "version": version,
-        "supported": True,
-        "reason": None,
-        "minimum": "3.11",
-    }
+    current = major, minor
+    report = {"version": f"{major}.{minor}", "supported": current >= MIN_PYTHON}
+    if current > TESTED_MAX_PYTHON:
+        return dict(report, status=WARNING, reason="newer_than_tested", tested_max="3.13")
+    if current < MIN_PYTHON:
+        return dict(report, status=ERROR, reason="below_minimum", minimum="3.11")
+    return dict(report, status=OK, reason=None, minimum="3.11")
 
 
 def _distribution_version(distribution: str) -> str | None:
@@ -221,68 +202,39 @@ def dependency_report(
     declared = _declared_constraints()
     report: list[dict[str, Any]] = []
     for distribution, module in entries:
-        present = True
-        detail: str | None = None
-        if module is not None:
-            try:
-                present = spec_finder(module) is not None
-            except Exception as exc:  # noqa: BLE001 - never echo the message
-                present = False
-                detail = safe_exception(exc)
-        version: Any = None
+        try:
+            present = module is None or spec_finder(module) is not None
+            detail = None if present else "not_installed"
+        except Exception as exc:
+            present, detail = False, safe_exception(exc)
+        version = None
+        status = ERROR if base else WARNING
         if present:
-            raw_version = _distribution_version(distribution)
-            if isinstance(raw_version, str) and Version is not None:
+            raw = _distribution_version(distribution)
+            check = _check_declared_version(distribution, raw, declared, base=base)
+            status, detail = check["status"], check["detail"]
+            if isinstance(raw, str) and Version is not None:
                 try:
-                    # Only a successfully parsed version is safe diagnostic
-                    # evidence; an old-but-valid version is kept as-is.
-                    version = str(Version(raw_version))
-                except Exception:  # noqa: BLE001 - invalid metadata is dropped
-                    version = None
-        status = OK if present else (ERROR if base else WARNING)
-        if present:
-            check = _check_declared_version(
-                distribution, raw_version, declared, base=base
-            )
-            if check["status"] != OK:
-                status = check["status"]
-                detail = check["detail"]
-        elif detail is None:
-            detail = "not_installed"
-        entry = {
-            "name": distribution,
-            "module": module,
-            "present": bool(present),
-            "version": version,
-            "status": status,
-            "detail": detail,
-        }
-        report.append(entry)
+                    version = str(Version(raw))
+                except Exception:
+                    pass  # Never print unparsed distribution metadata.
+        report.append({
+            "name": distribution, "module": module, "present": present,
+            "version": version, "status": status, "detail": detail,
+        })
     return report
 
 
 def is_remote_namespace(path: Any) -> bool:
     """True for UNC and network-namespace paths; never touches the filesystem."""
 
-    if path is None:
-        return False
     try:
         raw = os.fspath(path)
     except TypeError:
         return False
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8", errors="replace")
-    if not isinstance(raw, str):
-        return False
-    text = raw.strip()
-    if not text:
-        return False
-    # Normalize both separators in memory first: Windows accepts "\/server" and
-    # "/\server" as UNC, and POSIX Path("//server/share") silently drops one
-    # leading slash. Block any multi-prefix form conservatively; nothing here
-    # resolves or touches the filesystem.
-    normalized = text.replace("\\", "/")
-    return normalized.startswith("//")
+    return raw.strip().replace("\\", "/").startswith("//")
 
 
 def is_foreign_absolute_path(path: Path | str, *, native_path_type=Path) -> bool:
@@ -310,42 +262,25 @@ def describe_path(
     if is_remote_namespace(path):
         return {"location": "<network-path>", "exists": None, "bytes": None, "probed": False}
     root = Path(project_root).resolve()
-    candidate = Path(path)
-    raw = str(path)
-    # A Windows path is a relative filename on Linux (and vice versa); a POSIX
-    # absolute path is drive-relative on Windows. Detect both before native
-    # resolution so nothing foreign is probed and no raw path is echoed.
-    foreign_absolute = is_foreign_absolute_path(raw)
-    if foreign_absolute:
+    if is_foreign_absolute_path(path):
         return {"location": "<outside-project>", "exists": exists, "bytes": None, "probed": False}
-    candidate = candidate if candidate.is_absolute() else root / candidate
+    candidate = root / path
     if location is None:
-        root = Path(project_root).resolve()
+        from .workbench_latency import _safe_relative_location
         try:
-            resolved = candidate.resolve()
+            location = _safe_relative_location(candidate.resolve(), root) or "<outside-project>"
         except OSError:
             return {"location": "unresolved", "exists": None, "bytes": None, "probed": False}
-        if resolved == root or root in resolved.parents:
-            # Reuse the component sanitizer: a POSIX-legal filename may contain
-            # Windows separators, a drive letter or a UNC prefix, and none of
-            # those may leak a username or a share name into the report.
-            from .workbench_latency import _safe_relative_location
-
-            location = _safe_relative_location(resolved, root) or "<outside-project>"
-        else:
-            location = "<outside-project>"
-    path = candidate
     probed = exists is not None
     if exists is None:
         try:
-            exists = Path(path).exists()
+            exists = candidate.exists()
             probed = True
         except OSError:
             exists = None
     size: int | None = None
     if exists:
         try:
-            candidate = Path(path)
             if candidate.is_file():
                 size = candidate.stat().st_size
         except OSError:
@@ -406,6 +341,10 @@ def _default_fetch(url: str, timeout: float) -> Mapping[str, Any]:
     return payload
 
 
+def _online_warning(reason: str, *, checked: bool = False) -> dict[str, Any]:
+    return {"status": WARNING, "checked": checked, "reason": reason, "model_present": None}
+
+
 def check_online(
     endpoint: str,
     model: str,
@@ -417,51 +356,27 @@ def check_online(
 
     tags_url = tags_endpoint(endpoint)
     if tags_url is None:
-        return {
-            "status": WARNING,
-            "checked": False,
-            "reason": "unparsable_endpoint",
-            "model_present": None,
-        }
-    # Validate the configured endpoint itself first, so credentials, query
-    # strings or an out-of-range port are refused without dropping the reason.
-    raw_ok, raw_reason = _check_url(endpoint)
-    if not raw_ok:
-        return {
-            "status": WARNING,
-            "checked": False,
-            "reason": raw_reason,
-            "model_present": None,
-        }
-    ok, reason = _check_url(tags_url)
-    if not ok:
-        return {
-            "status": WARNING,
-            "checked": False,
-            "reason": reason,
-            "model_present": None,
-        }
+        return _online_warning("unparsable_endpoint")
+    # Check the original too: deriving /api/tags strips query and fragment.
+    for url in (endpoint, tags_url):
+        ok, reason = _check_url(url)
+        if not ok:
+            return _online_warning(reason)
     effective_timeout = max(0.1, min(float(timeout), 3.0))
     fetcher = fetch or _default_fetch
     try:
         payload = fetcher(tags_url, effective_timeout)
     except Exception as exc:  # noqa: BLE001 - category only, never the message
-        return {
-            "status": WARNING,
-            "checked": True,
-            "reason": safe_exception(exc),
-            "model_present": None,
-        }
-    names: list[str] = []
+        return _online_warning(safe_exception(exc), checked=True)
     models = payload.get("models") if isinstance(payload, Mapping) else None
-    if isinstance(models, list):
-        for item in models:
-            if isinstance(item, Mapping):
-                for key in ("name", "model"):
-                    value = item.get(key)
-                    if isinstance(value, str) and value:
-                        names.append(value)
-    present = model in names or any(name.split(":")[0] == model for name in names)
+    names = (
+        item.get(key) for item in (models if isinstance(models, list) else [])
+        if isinstance(item, Mapping) for key in ("name", "model")
+    )
+    present = any(
+        isinstance(name, str) and name and model in (name, name.partition(":")[0])
+        for name in names
+    )
     return {
         "status": OK if present else WARNING,
         "checked": True,
@@ -476,34 +391,21 @@ def summarize_audio(diagnostics: Mapping[str, Any]) -> dict[str, Any]:
     audio = diagnostics.get("audio")
     if not isinstance(audio, Mapping):
         return {"status": WARNING, "available": False}
-    summary: dict[str, Any] = {}
-    for name in ("soundfile", "sounddevice"):
+    summary: dict[str, Any] = {"status": OK}
+    for name in ("soundfile", "sounddevice", "portaudio", "default_input", "default_output"):
         entry = audio.get(name)
-        if isinstance(entry, Mapping):
-            summary[name] = {
-                "status": entry.get("status"),
-                "present": bool(entry.get("available")),
-                "version": entry.get("version"),
-            }
+        if not isinstance(entry, Mapping):
+            entry = {"status": WARNING}
+        status = entry.get("status")
+        item = {"status": status}
+        if name.startswith("default_"):
+            item["present"] = status == OK
         else:
-            summary[name] = {"status": WARNING, "present": False, "version": None}
-    portaudio = audio.get("portaudio")
-    summary["portaudio"] = {
-        "status": portaudio.get("status") if isinstance(portaudio, Mapping) else WARNING,
-        "version": portaudio.get("version") if isinstance(portaudio, Mapping) else None,
-    }
-    # Device names/indices are intentionally dropped; only presence is reported.
-    for key in ("default_input", "default_output"):
-        entry = audio.get(key)
-        summary[key] = {
-            "status": entry.get("status") if isinstance(entry, Mapping) else WARNING,
-            "present": bool(isinstance(entry, Mapping) and entry.get("status") == "ok"),
-        }
-    summary["status"] = OK
-    for key in ("soundfile", "sounddevice", "portaudio", "default_input", "default_output"):
-        value = summary.get(key)
-        status = value.get("status") if isinstance(value, Mapping) else WARNING
-        if status == "warning":
+            item["version"] = entry.get("version")
+            if name != "portaudio":
+                item["present"] = bool(entry.get("available"))
+        summary[name] = item
+        if status == WARNING:
             summary["status"] = WARNING
     return summary
 
@@ -514,8 +416,6 @@ def _local_path_report(cfg: AppConfig, root: Path, entry: Mapping[str, Any]) -> 
     raw = entry.get("path")
     if not raw:
         return {"location": "<not-configured>", "exists": None, "bytes": None, "probed": False}
-    if is_remote_namespace(raw):
-        return {"location": "<network-path>", "exists": None, "bytes": None, "probed": False}
     if entry.get("probed") is False:
         # The diagnostics collector did not probe; do a safe local check here.
         return describe_path(raw, root)
@@ -532,12 +432,9 @@ def _model_reports(
         "piper_model": describe_path(cfg.tts_piper_model, root),
         "piper_executable": describe_path(cfg.tts_piper_exe, root),
     }
-    ser_entry: Mapping[str, Any] | None = None
-    if isinstance(diagnostics, Mapping):
-        paths = diagnostics.get("paths")
-        if isinstance(paths, Mapping) and isinstance(paths.get("ser_model"), Mapping):
-            ser_entry = paths["ser_model"]
-    if ser_entry is not None:
+    paths = diagnostics.get("paths") if isinstance(diagnostics, Mapping) else None
+    ser_entry = paths.get("ser_model") if isinstance(paths, Mapping) else None
+    if isinstance(ser_entry, Mapping):
         models["ser_model"] = _local_path_report(cfg, root, ser_entry)
     elif cfg.ser_model is not None:
         models["ser_model"] = describe_path(cfg.ser_model, root)
@@ -598,16 +495,10 @@ def collect_doctor_report(
         }
 
     severity = worse(python["status"], worse(audio.get("status", WARNING), disk["status"]))
-    for entry in base:
+    for entry in (*base, *optional):
         severity = worse(severity, entry["status"])
-    for entry in optional:
-        severity = worse(severity, entry["status"])
-    for name, entry in models.items():
-        if entry.get("exists") is None:
-            if entry.get("location") == "<network-path>":
-                severity = worse(severity, WARNING)
-            continue
-        if not entry["exists"]:
+    for entry in models.values():
+        if entry.get("exists") is False or entry.get("location") == "<network-path>":
             severity = worse(severity, WARNING)
 
     online_report: dict[str, Any] | None = None
@@ -619,12 +510,7 @@ def collect_doctor_report(
                 fetch=fetch,
             )
         except Exception as exc:  # noqa: BLE001
-            online_report = {
-                "status": WARNING,
-                "checked": False,
-                "reason": safe_exception(exc),
-                "model_present": None,
-            }
+            online_report = _online_warning(safe_exception(exc))
         severity = worse(severity, str(online_report.get("status", WARNING)))
 
     return {
@@ -656,12 +542,9 @@ def render_report(report: Mapping[str, Any]) -> str:
         f"(supported={python['supported']}, reason={python.get('reason') or 'none'})"
     )
     lines.append(f"config source: {report.get('config_source')}")
-    lines.append("-- base dependencies --")
-    for entry in report["dependencies"]["base"]:
-        lines.append("  " + _format_dependency(entry))
-    lines.append("-- optional dependencies --")
-    for entry in report["dependencies"]["optional"]:
-        lines.append("  " + _format_dependency(entry))
+    for group in ("base", "optional"):
+        lines.append(f"-- {group} dependencies --")
+        lines.extend("  " + _format_dependency(entry) for entry in report["dependencies"][group])
     audio = report["audio"]
     lines.append(f"[{str(audio.get('status', WARNING)).upper()}] audio environment")
     for key in ("soundfile", "sounddevice", "portaudio", "default_input", "default_output"):

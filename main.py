@@ -45,26 +45,64 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--text", type=str, default="", help="直接指定 ASR 文本，便于调试")
     parser.add_argument("--record-seconds", type=float, default=5.0, help="mic 模式固定录音时长")
     parser.add_argument("--no-play", action="store_true", help="只生成回复音频，不播放")
-    parser.add_argument(
-        "--diagnose",
-        action="store_true",
-        help="只输出平台、依赖和音频设备诊断，然后退出",
-    )
-    parser.add_argument(
-        "--continuous",
-        action="store_true",
-        help="在 vad 或 mic 模式下常驻当前进程并连续执行多轮交互",
-    )
-    parser.add_argument(
-        "--streaming",
-        action="store_true",
-        help="启用 V1.8 流式 LLM、按句 TTS、时延指标；mic/vad 同时启用流式输入",
-    )
+    parser.add_argument("--diagnose", action="store_true", help="只输出平台、依赖和音频设备诊断，然后退出")
+    parser.add_argument("--continuous", action="store_true", help="在 vad 或 mic 模式下常驻当前进程并连续执行多轮交互")
+    parser.add_argument("--streaming", action="store_true", help="启用 V1.8 流式 LLM、按句 TTS、时延指标；mic/vad 同时启用流式输入")
     return parser.parse_args()
 
 
 def save_fsm_state(fsm: DialogueStateMachine, state_file: Path) -> None:
     save_json(state_file, {"trace": fsm.trace, "stage": fsm.stage.value})
+
+
+def _return_idle(fsm, state_file):
+    fsm.set(DialogueStage.IDLE)
+    save_fsm_state(fsm, state_file)
+
+
+def _file_input(args, fsm):
+    if not args.audio:
+        raise ValueError("--mode file 需要提供 --audio 路径")
+    path = Path(args.audio)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    print(f"[1/9] 使用已有音频：{path}")
+    fsm.set(DialogueStage.LISTENING)
+    return path
+
+
+def _print_emotion(name, state):
+    print(
+        f"      {name}=label={state.label}, V={state.valence:.2f}, "
+        f"A={state.arousal:.2f}, D={state.dominance:.2f}"
+    )
+
+
+def _analyze_emotion(ser, smoother, turn_audio, *, streaming):
+    print("[3/9] SER + 韵律情绪融合")
+    emotion = ser.predict(turn_audio)
+    prefix = "" if streaming else "instant/"
+    print(
+        f"      {prefix}fused_emotion={emotion.label}, intensity={emotion.intensity:.2f}, "
+        f"evidence_strength={emotion.confidence:.2f}"
+    )
+    print("[4/9] 情感状态平滑" + ("" if streaming else "：EMA + 时间衰减"))
+    smoothed = smoother.update(emotion)
+    _print_emotion("smoothed_emotion_state", smoothed)
+    return emotion, smoothed
+
+
+def _save_action(strategy, lip_sync, action_file, serial_packet_file):
+    packet = build_serial_packet(strategy.action, lip_sync)
+    save_json(action_file, strategy.to_dict())
+    save_serial_packet(packet, serial_packet_file)
+
+
+def _remember(memory, turn_audio, user_text, emotion, strategy, reply_audio):
+    memory.append(PipelineState(
+        user_audio=str(turn_audio), user_text=user_text, emotion=emotion,
+        reply_text=strategy.reply_text, action=strategy.action, reply_audio=str(reply_audio),
+    ))
 
 
 def run_one_turn(
@@ -93,31 +131,16 @@ def run_one_turn(
         try:
             record_until_silence(turn_audio, cfg)
         except NoSpeechDetectedError:
-            if continuous:
-                print("      未检测到有效语音，本轮结束，继续监听")
-            else:
-                print("      未检测到有效语音，本轮结束")
-            decayed = smoother.decay()
-            print(
-                "      no_evidence_decay="
-                f"label={decayed.label}, V={decayed.valence:.2f}, "
-                f"A={decayed.arousal:.2f}, D={decayed.dominance:.2f}"
-            )
-            fsm.set(DialogueStage.IDLE)
-            save_fsm_state(fsm, state_file)
+            print("      未检测到有效语音，本轮结束" + ("，继续监听" if continuous else ""))
+            _print_emotion("no_evidence_decay", smoother.decay())
+            _return_idle(fsm, state_file)
             return
     elif args.mode == "mic":
         print(f"[1/9] 麦克风固定录音 {args.record_seconds:.1f}s -> {turn_audio}")
         fsm.set(DialogueStage.LISTENING)
         record_from_mic(turn_audio, seconds=args.record_seconds, sample_rate=cfg.sample_rate)
     elif args.mode == "file":
-        if not args.audio:
-            raise ValueError("--mode file 需要提供 --audio 路径")
-        turn_audio = Path(args.audio)
-        if not turn_audio.exists():
-            raise FileNotFoundError(turn_audio)
-        print(f"[1/9] 使用已有音频：{turn_audio}")
-        fsm.set(DialogueStage.LISTENING)
+        turn_audio = _file_input(args, fsm)
     else:
         print(f"[1/9] console 模式：生成占位音频 -> {turn_audio}")
         make_dummy_wav(turn_audio, seconds=1.0, sample_rate=cfg.sample_rate)
@@ -126,21 +149,7 @@ def run_one_turn(
     print("[2/9] 进入 Thinking：SER / ASR / LLM")
     fsm.set(DialogueStage.THINKING)
 
-    print("[3/9] SER + 韵律情绪融合")
-    emotion = ser.predict(turn_audio)
-    print(
-        f"      instant/fused_emotion={emotion.label}, "
-        f"intensity={emotion.intensity:.2f}, "
-        f"evidence_strength={emotion.confidence:.2f}"
-    )
-
-    print("[4/9] 情感状态平滑：EMA + 时间衰减")
-    smoothed = smoother.update(emotion)
-    print(
-        "      smoothed_emotion_state="
-        f"label={smoothed.label}, V={smoothed.valence:.2f}, "
-        f"A={smoothed.arousal:.2f}, D={smoothed.dominance:.2f}"
-    )
+    emotion, smoothed = _analyze_emotion(ser, smoother, turn_audio, streaming=False)
 
     print("[5/9] 语音转文本 ASR")
     if args.text:
@@ -157,8 +166,7 @@ def run_one_turn(
                 print("      ASR 未返回有效文本，本轮结束，继续监听")
             else:
                 print("      ASR did not return speech text; skipping LLM/TTS for this turn.")
-            fsm.set(DialogueStage.IDLE)
-            save_fsm_state(fsm, state_file)
+            _return_idle(fsm, state_file)
             if not continuous:
                 print("完成：未识别到有效语音，状态机已回到 Idle")
             return
@@ -182,9 +190,7 @@ def run_one_turn(
     lip_sync = build_energy_lip_sync(reply_audio)
     strategy.action["lip_sync"] = lip_sync
     strategy.action["dialogue_stage"] = fsm.stage.value
-    serial_packet = build_serial_packet(strategy.action, lip_sync)
-    save_json(action_file, strategy.to_dict())
-    save_serial_packet(serial_packet, serial_packet_file)
+    _save_action(strategy, lip_sync, action_file, serial_packet_file)
     save_fsm_state(fsm, state_file)
     print(f"      已保存动作策略：{action_file}")
     print(f"      serial_packet={serial_packet_file}")
@@ -195,19 +201,29 @@ def run_one_turn(
         play_wav(reply_audio)
     else:
         print("      --no-play 已启用，跳过播放")
-    fsm.set(DialogueStage.IDLE)
-    save_fsm_state(fsm, state_file)
+    _return_idle(fsm, state_file)
 
-    state = PipelineState(
-        user_audio=str(turn_audio),
-        user_text=user_text,
-        emotion=emotion,
-        reply_text=strategy.reply_text,
-        action=strategy.action,
-        reply_audio=str(reply_audio),
-    )
-    memory.append(state)
+    _remember(memory, turn_audio, user_text, emotion, strategy, reply_audio)
     print("完成：VAD/录音 -> SER+韵律融合 -> 情绪平滑 -> ASR -> LLM策略 -> TTS -> 短时能量唇动 -> 动作策略 JSON")
+
+
+def _save_stream_logs(controller, metrics_file, events_file, **details):
+    events = [event.to_dict() for event in controller.history]
+    if details.get("cancelled"):
+        save_json(events_file, events)
+    metrics = {
+        "summary": controller.latency_summary(),
+        "turns": controller.latency_history(),
+        "late_events": controller.late_events,
+        "dropped_event_history": controller.dropped_history_events,
+        **details,
+    }
+    save_json(metrics_file, metrics)
+    if not details.get("cancelled"):
+        save_json(events_file, events)
+    if details.get("failed"):
+        save_json(metrics_file.with_name("streaming_failure_metrics.json"), metrics)
+        save_json(events_file.with_name("streaming_failure_events.json"), events)
 
 
 def run_one_streaming_turn(
@@ -238,22 +254,10 @@ def run_one_streaming_turn(
                 raise RuntimeError("streaming microphone mode requires ASRAdapter")
             print(f"[1/9] V1.8 流式麦克风 + VAD -> {turn_audio}")
             fsm.set(DialogueStage.LISTENING)
-            user_text = capture_streaming_microphone(
-                cfg,
-                asr,
-                runtime,
-                handle,
-                turn_audio,
-            ).strip()
+            user_text = capture_streaming_microphone(cfg, asr, runtime, handle, turn_audio).strip()
             captured_streaming_asr = True
         elif args.mode == "file":
-            if not args.audio:
-                raise ValueError("--mode file 需要提供 --audio 路径")
-            turn_audio = Path(args.audio)
-            if not turn_audio.exists():
-                raise FileNotFoundError(turn_audio)
-            print(f"[1/9] 使用已有音频：{turn_audio}")
-            fsm.set(DialogueStage.LISTENING)
+            turn_audio = _file_input(args, fsm)
             if args.text:
                 user_text = args.text.strip()
             else:
@@ -274,27 +278,14 @@ def run_one_streaming_turn(
             )
         if not user_text:
             runtime.cancel_current(reason="empty_asr")
-            fsm.set(DialogueStage.IDLE)
-            save_fsm_state(fsm, state_file)
+            _return_idle(fsm, state_file)
             print("      ASR 未返回有效 final 文本，本轮结束")
             return
         print(f"      final_user_text={user_text}")
 
         print("[2/9] 进入 Thinking：SER / streaming LLM")
         fsm.set(DialogueStage.THINKING)
-        print("[3/9] SER + 韵律情绪融合")
-        emotion = ser.predict(turn_audio)
-        print(
-            f"      fused_emotion={emotion.label}, intensity={emotion.intensity:.2f}, "
-            f"evidence_strength={emotion.confidence:.2f}"
-        )
-        print("[4/9] 情感状态平滑")
-        smoothed = smoother.update(emotion)
-        print(
-            "      smoothed_emotion_state="
-            f"label={smoothed.label}, V={smoothed.valence:.2f}, "
-            f"A={smoothed.arousal:.2f}, D={smoothed.dominance:.2f}"
-        )
+        emotion, smoothed = _analyze_emotion(ser, smoother, turn_audio, streaming=True)
 
         print("[5/9] 读取 final-only 短期记忆")
         history = memory.load()
@@ -315,41 +306,21 @@ def run_one_streaming_turn(
         print(f"      reply_audio={reply_audio}, chunks={result.audio_chunks}")
 
         print("[7/9] 保存兼容动作策略、串口包和流式指标")
-        serial_packet = build_serial_packet(result.strategy.action, result.lip_sync)
-        save_json(action_file, result.strategy.to_dict())
-        save_serial_packet(serial_packet, serial_packet_file)
-        save_json(
-            metrics_file,
-            {
-                "last_turn": result.latency.to_dict(),
-                "summary": runtime.controller.latency_summary(),
-                "turns": runtime.controller.latency_history(),
-                "late_events": runtime.controller.late_events,
-                "dropped_event_history": runtime.controller.dropped_history_events,
-                "tts_backpressure_events": result.backpressure_events,
-            },
+        _save_action(result.strategy, result.lip_sync, action_file, serial_packet_file)
+        _save_stream_logs(
+            runtime.controller, metrics_file, events_file,
+            last_turn=result.latency.to_dict(), tts_backpressure_events=result.backpressure_events,
         )
-        save_json(events_file, [event.to_dict() for event in runtime.controller.history])
 
         print("[8/9] final transcript/reply 写入记忆一次")
-        state = PipelineState(
-            user_audio=str(turn_audio),
-            user_text=user_text,
-            emotion=emotion,
-            reply_text=result.strategy.reply_text,
-            action=result.strategy.action,
-            reply_audio=str(reply_audio),
-        )
-        memory.append(state)
+        _remember(memory, turn_audio, user_text, emotion, result.strategy, reply_audio)
 
         print("[9/9] 流式轮次完成，状态机回到 Idle")
-        fsm.set(DialogueStage.IDLE)
-        save_fsm_state(fsm, state_file)
+        _return_idle(fsm, state_file)
     except NoSpeechDetectedError:
         runtime.cancel_current(reason="no_speech")
         decayed = smoother.decay()
-        fsm.set(DialogueStage.IDLE)
-        save_fsm_state(fsm, state_file)
+        _return_idle(fsm, state_file)
         if continuous:
             print(f"      未检测到语音，继续监听；emotion_decay={decayed.label}")
         else:
@@ -359,34 +330,16 @@ def run_one_streaming_turn(
             runtime.controller.fail_turn(handle.turn_id, exc)
         else:
             runtime.cancel_current(reason="turn_failed")
-        fsm.set(DialogueStage.IDLE)
-        save_fsm_state(fsm, state_file)
+        _return_idle(fsm, state_file)
         snapshot = runtime.controller.last_turn_snapshot
         diagnostics = {
-            "summary": runtime.controller.latency_summary(),
-            "turns": runtime.controller.latency_history(),
-            "late_events": runtime.controller.late_events,
-            "dropped_event_history": runtime.controller.dropped_history_events,
             "tts_backpressure_events": runtime.tts_backpressure_events,
             "failed": True,
-            "error": {
-                "type": type(exc).__name__,
-                "message": str(exc),
-            },
+            "error": {"type": type(exc).__name__, "message": str(exc)},
         }
         if snapshot is not None and snapshot.turn_id == handle.turn_id:
             diagnostics["last_turn"] = snapshot.to_dict()
-        serialized_events = [event.to_dict() for event in runtime.controller.history]
-        save_json(metrics_file, diagnostics)
-        save_json(events_file, serialized_events)
-        save_json(
-            metrics_file.with_name("streaming_failure_metrics.json"),
-            diagnostics,
-        )
-        save_json(
-            events_file.with_name("streaming_failure_events.json"),
-            serialized_events,
-        )
+        _save_stream_logs(runtime.controller, metrics_file, events_file, **diagnostics)
         if continuous:
             print(
                 f"      [TURN ERROR] {type(exc).__name__}: {exc}; "
@@ -528,73 +481,34 @@ def main() -> None:
                 f"barge_in={str(cfg.stream_barge_in_enabled).lower()}"
             )
 
+        turn_args = dict(
+            args=args, cfg=cfg, continuous=continuous, fsm=fsm, ser=ser, asr=asr,
+            smoother=smoother, memory=memory, user_audio=user_audio, reply_audio=reply_audio,
+            action_file=action_file, serial_packet_file=serial_packet_file, state_file=state_file,
+        )
         turn_number = 1
-        _maybe_warmup_streaming(cfg, streaming_runtime if streaming else None)
+        _maybe_warmup_streaming(cfg, streaming_runtime)
         while True:
             print(f"[TURN {turn_number}] 开始监听")
             if streaming:
                 if streaming_runtime is None:  # pragma: no cover
                     raise RuntimeError("streaming runtime was not initialized")
                 run_one_streaming_turn(
-                    args=args,
-                    cfg=cfg,
-                    continuous=continuous,
-                    fsm=fsm,
-                    ser=ser,
-                    asr=asr,
-                    runtime=streaming_runtime,
-                    smoother=smoother,
-                    memory=memory,
-                    user_audio=user_audio,
-                    reply_audio=reply_audio,
-                    action_file=action_file,
-                    serial_packet_file=serial_packet_file,
-                    state_file=state_file,
-                    metrics_file=streaming_metrics_file,
-                    events_file=streaming_events_file,
+                    **turn_args, runtime=streaming_runtime,
+                    metrics_file=streaming_metrics_file, events_file=streaming_events_file,
                 )
             else:
-                run_one_turn(
-                    args=args,
-                    cfg=cfg,
-                    continuous=continuous,
-                    fsm=fsm,
-                    ser=ser,
-                    asr=asr,
-                    generator=generator,
-                    tts=tts,
-                    smoother=smoother,
-                    memory=memory,
-                    user_audio=user_audio,
-                    reply_audio=reply_audio,
-                    action_file=action_file,
-                    serial_packet_file=serial_packet_file,
-                    state_file=state_file,
-                )
+                run_one_turn(**turn_args, generator=generator, tts=tts)
             if not continuous:
                 break
             turn_number += 1
     except KeyboardInterrupt:
         if streaming_runtime is not None:
             streaming_runtime.cancel_current(reason="keyboard_interrupt")
-            save_json(
-                streaming_events_file,
-                [event.to_dict() for event in streaming_runtime.controller.history],
+            _save_stream_logs(
+                streaming_runtime.controller, streaming_metrics_file, streaming_events_file, cancelled=True
             )
-            save_json(
-                streaming_metrics_file,
-                {
-                    "summary": streaming_runtime.controller.latency_summary(),
-                    "turns": streaming_runtime.controller.latency_history(),
-                    "late_events": streaming_runtime.controller.late_events,
-                    "dropped_event_history": (
-                        streaming_runtime.controller.dropped_history_events
-                    ),
-                    "cancelled": True,
-                },
-            )
-        fsm.set(DialogueStage.IDLE)
-        save_fsm_state(fsm, state_file)
+        _return_idle(fsm, state_file)
         print("\n已收到 Ctrl+C，状态机已回到 Idle，程序正常退出")
     finally:
         try:

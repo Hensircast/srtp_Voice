@@ -8,6 +8,8 @@ from threading import Lock
 from time import monotonic
 from typing import Any, Callable, Dict, Iterable, Mapping, Protocol
 
+from .utils import require_int, require_positive_seconds
+
 
 @dataclass
 class AudioChunk:
@@ -102,10 +104,7 @@ class StreamEvent:
             raise ValueError(f"Unsupported stream event type: {self.event_type!r}") from exc
         if not self.turn_id:
             raise ValueError("Stream events require a non-empty turn_id")
-        if isinstance(self.sequence, bool) or not isinstance(self.sequence, int):
-            raise TypeError("Stream event sequence must be an integer")
-        if self.sequence < 0:
-            raise ValueError("Stream event sequence must be non-negative")
+        require_int(self.sequence, "Stream event sequence")
         if not isfinite(self.timestamp):
             raise ValueError("Stream event timestamp must be finite")
         object.__setattr__(self, "event_type", event_type)
@@ -133,10 +132,7 @@ class StreamEventFactory:
     ) -> None:
         if not turn_id:
             raise ValueError("StreamEventFactory requires a non-empty turn_id")
-        if isinstance(starting_sequence, bool) or not isinstance(starting_sequence, int):
-            raise TypeError("starting_sequence must be an integer")
-        if starting_sequence < 0:
-            raise ValueError("starting_sequence must be non-negative")
+        require_int(starting_sequence, "starting_sequence")
         self.turn_id = turn_id
         self._clock = clock or monotonic
         self._next_sequence = starting_sequence
@@ -183,6 +179,28 @@ _TIMING_MARKS = {
     StreamEventType.TURN_CANCELLED: "turn_cancelled",
 }
 
+
+# Shared with the workbench allowlist. The order of total endpoints is significant.
+_LATENCY_INTERVALS = (
+    ("vad_start_ms", "turn_started", "vad_started"),
+    ("vad_duration_ms", "vad_started", "vad_stopped"),
+    ("asr_first_partial_ms", "vad_started", "asr_first_partial"),
+    ("asr_final_ms", "vad_stopped", "asr_final"),
+    ("post_asr_setup_ms", "asr_final", "llm_request_started"),
+    ("endpoint_to_first_audio_ms", "vad_stopped", "first_audio_chunk_ready"),
+    ("endpoint_to_playback_ms", "vad_stopped", "playback_started"),
+    ("llm_first_token_ms", "llm_request_started", "llm_first_token"),
+    ("first_sentence_ms", "llm_request_started", "first_sentence_ready"),
+    ("tts_first_chunk_ms", "first_sentence_ready", "first_audio_chunk_ready"),
+    ("time_to_first_token_ms", "turn_started", "llm_first_token"),
+    ("time_to_first_sentence_ms", "turn_started", "first_sentence_ready"),
+    ("time_to_first_audio_ms", "turn_started", "first_audio_chunk_ready"),
+    ("time_to_playback_ms", "turn_started", "playback_started"),
+    ("playback_duration_ms", "playback_started", "playback_finished"),
+    ("turn_total_ms", "turn_started", "turn_finished"),
+    ("turn_total_ms", "turn_started", "playback_finished"),
+    ("turn_total_ms", "turn_started", "turn_cancelled"),
+)
 
 _DIAGNOSTICS_DURATION_FIELDS = (
     "server_total_ms",
@@ -234,27 +252,17 @@ def sanitize_llm_diagnostics(payload: Any) -> Dict[str, Any]:
         return {}
     cleaned: list[Dict[str, Any]] = []
     # Slice first: a bounded sequence is never fully iterated.
-    for item in raw_requests[:4]:
+    for item in raw_requests[:_DIAGNOSTICS_MAX_ENTRIES]:
         if not isinstance(item, Mapping):
             continue
         entry: Dict[str, Any] = {}
-        for field in _DIAGNOSTICS_DURATION_FIELDS:
-            if field not in item:
-                continue
-            value = _sanitize_diagnostics_number(item[field], count=False)
-            if value is not None:
-                entry[field] = value
-        for field in _DIAGNOSTICS_COUNT_FIELDS:
-            if field not in item:
-                continue
-            value = _sanitize_diagnostics_number(item[field], count=True)
+        for field in (*_DIAGNOSTICS_DURATION_FIELDS, *_DIAGNOSTICS_COUNT_FIELDS):
+            value = _sanitize_diagnostics_number(item.get(field), count=field in _DIAGNOSTICS_COUNT_FIELDS)
             if value is not None:
                 entry[field] = value
         if entry:
             cleaned.append(entry)
-    if not cleaned:
-        return {}
-    return {"llm_server_requests": cleaned}
+    return {"llm_server_requests": cleaned} if cleaned else {}
 
 
 @dataclass(frozen=True)
@@ -320,32 +328,9 @@ class TurnTiming:
     def snapshot(self) -> TurnTimingSnapshot:
         marks = dict(self._marks)
         latencies: Dict[str, float] = {}
-
-        def add(name: str, start: str, end: str) -> None:
-            if start in marks and end in marks:
+        for name, start, end in _LATENCY_INTERVALS:
+            if name not in latencies and start in marks and end in marks:
                 latencies[name] = round((marks[end] - marks[start]) * 1000.0, 3)
-
-        add("vad_start_ms", "turn_started", "vad_started")
-        add("vad_duration_ms", "vad_started", "vad_stopped")
-        add("asr_first_partial_ms", "vad_started", "asr_first_partial")
-        add("asr_final_ms", "vad_stopped", "asr_final")
-        add("post_asr_setup_ms", "asr_final", "llm_request_started")
-        add("endpoint_to_first_audio_ms", "vad_stopped", "first_audio_chunk_ready")
-        add("endpoint_to_playback_ms", "vad_stopped", "playback_started")
-        add("llm_first_token_ms", "llm_request_started", "llm_first_token")
-        add("first_sentence_ms", "llm_request_started", "first_sentence_ready")
-        add("tts_first_chunk_ms", "first_sentence_ready", "first_audio_chunk_ready")
-        add("time_to_first_token_ms", "turn_started", "llm_first_token")
-        add("time_to_first_sentence_ms", "turn_started", "first_sentence_ready")
-        add("time_to_first_audio_ms", "turn_started", "first_audio_chunk_ready")
-        add("time_to_playback_ms", "turn_started", "playback_started")
-        add("playback_duration_ms", "playback_started", "playback_finished")
-        if "turn_finished" in marks:
-            add("turn_total_ms", "turn_started", "turn_finished")
-        elif "playback_finished" in marks:
-            add("turn_total_ms", "turn_started", "playback_finished")
-        elif "turn_cancelled" in marks:
-            add("turn_total_ms", "turn_started", "turn_cancelled")
         return TurnTimingSnapshot(
             self.turn_id,
             marks,
@@ -373,8 +358,7 @@ class LatencyTracker:
     """Collect per-turn latency snapshots and aggregate p50/p95 metrics."""
 
     def __init__(self, *, max_samples: int = 1000) -> None:
-        if max_samples < 1:
-            raise ValueError("max_samples must be at least 1")
+        require_int(max_samples, "max_samples", positive=True)
         self._active: Dict[str, TurnTiming] = {}
         self._completed: deque[TurnTimingSnapshot] = deque(maxlen=max_samples)
         self._completed_count = 0
@@ -385,7 +369,9 @@ class LatencyTracker:
 
     def observe(self, event: StreamEvent) -> None:
         with self._lock:
-            timing = self._active.setdefault(event.turn_id, TurnTiming(event.turn_id))
+            timing = self._active.get(event.turn_id)
+            if timing is None:
+                timing = self._active[event.turn_id] = TurnTiming(event.turn_id)
             timing.observe(event)
 
     def finish_turn(self, turn_id: str) -> TurnTimingSnapshot:
@@ -516,20 +502,9 @@ class SentenceChunker:
         prefer_sentence_boundaries: bool = False,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        if isinstance(min_chars, bool) or not isinstance(min_chars, int):
-            raise TypeError("min_chars must be an integer")
-        if min_chars < 1:
-            raise ValueError("min_chars must be at least 1")
-        if isinstance(max_chars, bool) or not isinstance(max_chars, int):
-            raise TypeError("max_chars must be an integer")
-        if max_chars < 1:
-            raise ValueError("max_chars must be at least 1")
-        if isinstance(max_wait_seconds, bool) or not isinstance(
-            max_wait_seconds, (int, float)
-        ):
-            raise TypeError("max_wait_seconds must be numeric")
-        if not isfinite(max_wait_seconds) or max_wait_seconds <= 0:
-            raise ValueError("max_wait_seconds must be finite and greater than zero")
+        require_int(min_chars, "min_chars", positive=True)
+        require_int(max_chars, "max_chars", positive=True)
+        require_positive_seconds(max_wait_seconds, "max_wait_seconds")
         if not isinstance(prefer_sentence_boundaries, bool):
             raise TypeError("prefer_sentence_boundaries must be a boolean")
         self.turn_id = turn_id
