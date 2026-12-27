@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Protocol
 
-from .audio_io import read_wav_frames, write_pcm16_wav
+from .audio_io import device_options, read_wav_frames, write_pcm16_wav
 from .lip_sync import build_energy_lip_sync, generate_lip_sync_from_pcm16
 from .utils import require_int
 from .streaming import AudioChunk, TextChunk, is_speakable_text
@@ -24,7 +24,8 @@ class SentenceSynthesizer(Protocol):
 class CancellableWavPlayer:
     """sounddevice playback that can be stopped from a barge-in thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, device: int | str | None = None) -> None:
+        self.device = device
         self._sounddevice: Any | None = None
         self._pcm_stream: Any | None = None
         self._stop_requested = False
@@ -44,7 +45,7 @@ class CancellableWavPlayer:
                 return
             self._sounddevice = sounddevice
             try:
-                sounddevice.play(data, sample_rate)
+                sounddevice.play(data, sample_rate, **device_options(self.device))
             except Exception:
                 self._sounddevice = None
                 raise
@@ -77,6 +78,7 @@ class CancellableWavPlayer:
                 return False
         with sounddevice.RawOutputStream(
             samplerate=sample_rate, channels=channels, dtype="int16", latency="low",
+            **device_options(self.device),
         ) as stream:
             with self._lock:
                 if self._stop_requested:
@@ -194,6 +196,7 @@ class IncrementalTTSPlayer:
         queue_maxsize: int = 4,
         temp_parent: Path | None = None,
         player: Callable[[Path], None] | None = None,
+        output_device: int | str | None = None,
         playback_enabled: bool = True,
         lip_sync_builder: Callable[[Path], Dict[str, Any]] = build_energy_lip_sync,
         on_audio_ready: Callable[[SynthesizedSpeechChunk], None] | None = None,
@@ -205,7 +208,7 @@ class IncrementalTTSPlayer:
         require_int(queue_maxsize, "queue_maxsize", positive=True)
         self.synthesizer = synthesizer
         self._default_player = player is None
-        self.player = CancellableWavPlayer() if player is None else player
+        self.player = CancellableWavPlayer(output_device) if player is None else player
         self._raw_stream = None
         self._raw_turn_id = None
         self.playback_enabled = playback_enabled

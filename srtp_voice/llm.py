@@ -12,7 +12,7 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - exercised by monkeypatch tests
     requests = None
 
-from .config import AppConfig
+from .config import AppConfig, is_windows_platform
 from .streaming import TextChunk
 from .types import EmotionResult, StrategyResult
 from .utils import close_quietly as _close_quietly
@@ -906,15 +906,16 @@ class StrategyGenerator:
         """Check the Ollama catalogue; the streaming path passes its own client."""
 
         req = req if req is not None else _require_requests()
+        shell = " PowerShell command" if is_windows_platform() else ""
         data = self._catalogue(
             req, self.cfg.llm_ollama_base_url, "/api/tags", "Ollama",
-            "Ollama is not running. Start it with PowerShell command: ollama serve",
+            f"Ollama is not running. Start it with{shell}: ollama serve",
         )
         names = {m.get("name", "") for m in data.get("models", []) if isinstance(m, dict)}
         if self.cfg.llm_model not in names:
             raise RuntimeError(
                 f"Ollama model '{self.cfg.llm_model}' is not installed. "
-                f"Download it with PowerShell command: ollama pull {self.cfg.llm_model}"
+                f"Download it with{shell}: ollama pull {self.cfg.llm_model}"
             )
 
     def _check_lmstudio(self) -> None:

@@ -25,6 +25,20 @@ def env_text(name: str, default: str | None = None) -> str | None:
     return os.getenv(name, "").strip() or default
 
 
+def parse_audio_device(value: str | None) -> int | str | None:
+    text = (value or "").strip()
+    return int(text) if text.isdecimal() else text or None
+
+
+def _input_rate() -> int | str | None:
+    value = env_text("AUDIO_INPUT_SAMPLE_RATE")
+    if value is None or value.lower() == "auto":
+        return "auto" if value else None
+    if value.isdecimal() and int(value) > 0:
+        return int(value)
+    raise ValueError("AUDIO_INPUT_SAMPLE_RATE must be blank, auto or a positive integer")
+
+
 def _strict_bool(name: str, default: bool, error: str) -> bool:
     value = os.getenv(name)
     if value is None:
@@ -187,6 +201,9 @@ class AppConfig:
     stream_llm_warmup: bool = False
     stream_parallel_ser: bool = True
     tts_piper_raw_stream: bool = False
+    audio_input_device: int | str | None = None
+    audio_output_device: int | str | None = None
+    audio_input_sample_rate: int | str | None = None
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -204,6 +221,9 @@ class AppConfig:
 
         return cls(
             sample_rate=int(os.getenv("SAMPLE_RATE", "16000")),
+            audio_input_device=parse_audio_device(env_text("AUDIO_INPUT_DEVICE")),
+            audio_output_device=parse_audio_device(env_text("AUDIO_OUTPUT_DEVICE")),
+            audio_input_sample_rate=_input_rate(),
             output_dir=Path(os.getenv("OUTPUT_DIR", "outputs")),
             memory_file=Path(os.getenv("MEMORY_FILE", "outputs/memory.json")),
             state_file=Path(os.getenv("STATE_FILE", "outputs/emotion_state.json")),

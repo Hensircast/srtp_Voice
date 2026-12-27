@@ -4,10 +4,12 @@ import math
 import struct
 import wave
 from collections import deque
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import List
 
 from .config import AppConfig
+from .utils import close_quietly, require_int
 from .vad import EnergyVAD, frame_rms, save_pcm16_wav
 
 
@@ -52,7 +54,140 @@ def write_pcm16_wav(path: Path, pcm: bytes, sample_rate: int = 16000) -> None:
     save_pcm16_wav(path, [pcm], sample_rate)
 
 
-def record_from_mic(path: Path, seconds: float, sample_rate: int = 16000) -> None:
+def device_options(device: int | str | None) -> dict:
+    return {} if device is None else {"device": device}
+
+
+def list_audio_devices() -> None:
+    """Enumerate only. Never open a stream or initialize the voice pipeline."""
+    try:
+        import sounddevice as sd
+
+        devices = sd.query_devices()
+        apis = sd.query_hostapis()
+        defaults = sd.default.device
+    except Exception as exc:
+        print(f"[WARNING] Cannot enumerate audio devices ({type(exc).__name__}). Check sounddevice/PortAudio.")
+        return
+    print("Index  Name | Host API | Input channels | Output channels | Default rate | Defaults")
+    if not devices:
+        print("No audio devices found.")
+    default_pair = tuple(defaults) if isinstance(defaults, (list, tuple)) and len(defaults) >= 2 else (-1, -1)
+    for index, info in enumerate(devices):
+        flags = [kind for i, kind in enumerate(("input", "output")) if index == default_pair[i]]
+        hostapi_idx = info.get("hostapi")
+        api = (
+            apis[hostapi_idx].get("name", "unknown")
+            if isinstance(hostapi_idx, int) and 0 <= hostapi_idx < len(apis)
+            else "unknown"
+        )
+        rate = info.get("default_samplerate")
+        rate_text = f"{rate:g} Hz" if isinstance(rate, (int, float)) else "unknown"
+        print(f"{index:>5}  {info.get('name', 'unknown')} | {api} | {info.get('max_input_channels', 0)} | "
+              f"{info.get('max_output_channels', 0)} | {rate_text} | {', '.join(flags)}")
+
+
+def _interpolate(pcm, src_rate, dst_rate, count, phase=0) -> bytes:
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    if not phase and src_rate % dst_rate == 0:
+        values = samples[::src_rate // dst_rate][:count]
+    else:
+        values = []
+        for _ in range(count):
+            index, fraction = divmod(phase, dst_rate)
+            left = samples[index]
+            right = samples[min(index + 1, len(samples) - 1)]
+            values.append(left + round((right - left) * fraction / dst_rate))
+            phase += src_rate
+    return struct.pack(f"<{count}h", *values)
+
+
+def resample_pcm16_mono(pcm16: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Resample a complete mono little-endian PCM16 clip, holding the last sample at EOF."""
+    require_int(src_rate, "src_rate", positive=True)
+    require_int(dst_rate, "dst_rate", positive=True)
+    if len(pcm16) % 2:
+        raise ValueError("PCM16 requires complete samples")
+    if src_rate == dst_rate or not pcm16:
+        return pcm16
+    count = max(1, round(len(pcm16) // 2 * dst_rate / src_rate))
+    return _interpolate(pcm16, src_rate, dst_rate, count)
+
+
+class PCM16FrameResampler:
+    """Keep fractional source position between frames, including 44.1 kHz / 32 ms."""
+
+    def __init__(self, src_rate: int, dst_rate: int, samples: int):
+        self.src_rate, self.dst_rate, self.samples = src_rate, dst_rate, samples
+        self._pending = bytearray()
+        self._phase = 0
+
+    def feed(self, pcm: bytes):
+        if self.src_rate == self.dst_rate:
+            yield pcm
+            return
+        self._pending.extend(pcm)
+        while True:
+            advance, phase = divmod(self._phase + self.samples * self.src_rate, self.dst_rate)
+            last = self._phase + (self.samples - 1) * self.src_rate
+            needed = max(advance, 1 + (last + self.dst_rate - 1) // self.dst_rate)
+            if len(self._pending) < needed * 2:
+                return
+            frame = _interpolate(self._pending[:needed * 2], self.src_rate, self.dst_rate,
+                                 self.samples, self._phase)
+            del self._pending[:advance * 2]
+            self._phase = phase
+            yield frame
+
+
+def open_at_input_rate(sd, sample_rate, input_rate, device, open_stream):
+    """Retry only opening/starting the stream, never an in-progress recording."""
+    first = sample_rate if input_rate in (None, "auto") else input_rate
+    require_int(first, "audio input rate", positive=True)
+    try:
+        try:
+            return open_stream(first)
+        except Exception:
+            if input_rate != "auto":
+                raise
+            info = sd.query_devices(kind="input", **device_options(device))
+            fallback = round(info["default_samplerate"])
+            if fallback <= 0 or fallback == first:
+                raise
+            return open_stream(fallback)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Cannot open microphone ({exc}). Check --list-audio-devices and Linux ALSA/USB "
+            "permissions or set AUDIO_INPUT_SAMPLE_RATE=auto."
+        ) from exc
+
+
+@contextmanager
+def _recording_frames(sd, sample_rate, samples, device, input_rate):
+    with ExitStack() as stack:
+        def start(rate):
+            blocksize = math.ceil(samples * rate / sample_rate)
+            stream = sd.RawInputStream(samplerate=rate, channels=1, dtype="int16",
+                                       blocksize=blocksize, **device_options(device))
+            try:
+                return stack.enter_context(stream), rate, blocksize
+            except BaseException:
+                close_quietly(stream)
+                raise
+
+        stream, rate, blocksize = open_at_input_rate(sd, sample_rate, input_rate, device, start)
+        converter = PCM16FrameResampler(rate, sample_rate, samples)
+
+        def frames():
+            while True:
+                data, _ = stream.read(blocksize)
+                yield from converter.feed(bytes(data))
+
+        yield frames()
+
+
+def record_from_mic(path: Path, seconds: float, sample_rate: int = 16000, *,
+                    device: int | str | None = None, input_rate: int | str | None = None) -> None:
     """Record a fixed duration from the microphone."""
     try:
         import sounddevice as sd
@@ -61,7 +196,15 @@ def record_from_mic(path: Path, seconds: float, sample_rate: int = 16000) -> Non
         raise RuntimeError("mic mode requires sounddevice and soundfile: pip install sounddevice soundfile") from exc
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    audio = sd.rec(int(seconds * sample_rate), samplerate=sample_rate, channels=1, dtype="float32")
+    samples = int(seconds * sample_rate)
+    if input_rate is not None:
+        with _recording_frames(sd, sample_rate, samples, device, input_rate) as frames:
+            write_pcm16_wav(path, next(frames), sample_rate)
+        return
+    audio = open_at_input_rate(
+        sd, sample_rate, None, device,
+        lambda rate: sd.rec(samples, samplerate=rate, channels=1, dtype="float32", **device_options(device)),
+    )
     sd.wait()
     sf.write(str(path), audio, sample_rate)
 
@@ -94,16 +237,11 @@ def record_until_silence(path: Path, cfg: AppConfig) -> None:
     started = False
 
     print("      正在监听，请先短暂保持安静，然后说话。")
-    with sd.RawInputStream(
-        samplerate=cfg.sample_rate,
-        channels=1,
-        dtype="int16",
-        blocksize=frame_samples,
-    ) as stream:
+    with _recording_frames(sd, cfg.sample_rate, frame_samples, cfg.audio_input_device,
+                           cfg.audio_input_sample_rate) as frames:
         noise_rms_values: List[float] = []
         for _ in range(calibration_frames):
-            data, overflowed = stream.read(frame_samples)
-            frame = bytes(data)
+            frame = next(frames)
             if len(frame) == frame_bytes:
                 noise_rms_values.append(_rms_pcm16(frame))
 
@@ -125,8 +263,7 @@ def record_until_silence(path: Path, cfg: AppConfig) -> None:
         )
 
         for frame_index in range(max(0, max_frames - calibration_frames)):
-            data, overflowed = stream.read(frame_samples)
-            frame = bytes(data)
+            frame = next(frames)
             if len(frame) != frame_bytes:
                 continue
 
@@ -161,7 +298,7 @@ def record_until_silence(path: Path, cfg: AppConfig) -> None:
     write_pcm16_wav(path, b"".join(recorded), sample_rate=cfg.sample_rate)
 
 
-def play_wav(path: Path) -> None:
+def play_wav(path: Path, *, device: int | str | None = None) -> None:
     """Play a WAV file when playback dependencies are installed."""
     try:
         import sounddevice as sd
@@ -174,7 +311,7 @@ def play_wav(path: Path) -> None:
         print(f"      audio file does not exist: {path}")
         return
     data, sr = sf.read(str(path), dtype="float32")
-    sd.play(data, sr)
+    sd.play(data, sr, **device_options(device))
     sd.wait()
 
 

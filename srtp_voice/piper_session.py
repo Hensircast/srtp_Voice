@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
+import signal
 import struct
 import subprocess
 import threading
@@ -26,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
-from .config import AppConfig, is_windows_platform
+from .config import AppConfig, default_piper_executable, is_windows_platform
 from .streaming import AudioChunk
 from .utils import close_quietly, require_int
 
@@ -112,6 +114,25 @@ def _validate_wav(path: Path) -> tuple[int, int] | None:
     return frames, sample_rate
 
 
+def resolve_piper_executable(cfg: AppConfig) -> Path:
+    """Only the missing, bundled POSIX default may fall back to a system binary."""
+    exe = Path(cfg.tts_piper_exe)
+    if exe.is_file():
+        return exe
+    if not is_windows_platform() and exe == default_piper_executable("Linux"):
+        found = shutil.which("piper")
+        if found:
+            return Path(found)
+        try:
+            local = Path.home() / ".local/bin/piper"
+        except RuntimeError:
+            local = None
+        for path in (local, Path("/usr/local/bin/piper"), Path("/usr/bin/piper")):
+            if path and path.is_file() and _is_executable(path):
+                return path
+    raise FileNotFoundError(f"piper executable not found: {exe}")
+
+
 def build_piper_command(
     cfg: AppConfig,
     *,
@@ -137,8 +158,8 @@ def _piper_command(cfg, json_input, command_prefix=(), *, windows, output=None):
     if prefix:
         if not Path(prefix[0]).is_file():
             raise FileNotFoundError(f"piper launcher not found: {prefix[0]}")
-    elif not exe.is_file():
-        raise FileNotFoundError(f"piper executable not found: {exe}")
+    else:
+        exe = resolve_piper_executable(cfg)
     if not prefix and not windows and not _is_executable(exe):
         error = PiperSessionError if persistent else RuntimeError
         raise error(
@@ -185,6 +206,35 @@ def _is_executable(path: Path) -> bool:
     return os.access(path, os.X_OK)
 
 
+def _start_piper(popen, cmd, **kwargs):
+    """Return a child and its private session ID, never infer ownership on legacy launches."""
+    if hasattr(os, "killpg"):
+        try:
+            child = popen(cmd, start_new_session=True, **kwargs)
+        except TypeError as exc:
+            if "start_new_session" not in str(exc):
+                raise
+        else:
+            return child, child.pid
+    return popen(cmd, **kwargs), None
+
+
+def _kill_piper(process, session_id) -> None:
+    # Check before poll()/wait() reaps the session leader. Never signal an
+    # inherited process group or use a stale PID after the child was reaped.
+    if (type(session_id) is int and session_id > 1 and process.pid == session_id
+            and process.returncode is None):
+        try:
+            if (session_id != os.getpgrp() and os.getpgid(session_id) == session_id
+                    and os.getsid(session_id) == session_id):
+                os.killpg(session_id, signal.SIGKILL)
+                return
+        except OSError:
+            pass
+    if process.poll() is None:
+        process.kill()
+
+
 def _raw_sample_rate(cfg: AppConfig) -> int:
     path = cfg.tts_piper_config or Path(str(cfg.tts_piper_model) + ".json")
     if not path.is_file() and cfg.tts_piper_config is None:
@@ -206,6 +256,7 @@ class RawPiperStream:
         self._iteration = threading.Lock()
         self._process: subprocess.Popen | None = None
         self._cancelled = False
+        self._session_id = None
         self._timed_out = False
         self._reader = self._read(cfg, text.strip(), chunk_ms, command_prefix)
 
@@ -229,8 +280,8 @@ class RawPiperStream:
         with self._lock:
             self._cancelled = True
             self._timed_out |= timeout
-            if self._process is not None and self._process.poll() is None:
-                self._process.kill()
+            if self._process is not None:
+                _kill_piper(self._process, self._session_id)
 
     def _read(self, cfg, text, chunk_ms, command_prefix) -> Iterator[AudioChunk]:
         cmd = build_piper_command(cfg, json_input=True, command_prefix=command_prefix)
@@ -241,10 +292,12 @@ class RawPiperStream:
         with self._lock:
             if self._cancelled:
                 return
-            process = self._process = subprocess.Popen(
+            process, self._session_id = _start_piper(
+                subprocess.Popen,
                 [*cmd, "--output_raw"], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
+            self._process = process
         try:
             timer.start()
             try:
@@ -278,8 +331,8 @@ class RawPiperStream:
             if timer.is_alive():
                 timer.join()
             try:
-                if process.poll() is None:
-                    process.kill()
+                if process.returncode is None:
+                    _kill_piper(process, self._session_id)
                 process.wait(timeout=TEARDOWN_TIMEOUT_SECONDS)
             finally:
                 close_quietly(process.stdin)
@@ -301,6 +354,8 @@ class PersistentPiperSession:
         self.cfg = cfg
         self._command_prefix = list(command_prefix) if command_prefix else None
         self._popen_factory = popen or subprocess.Popen
+        self._session_id = None
+        self._shutdown = threading.Event()
         self._process: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
         self._path_queue: deque[str] = deque(maxlen=ACK_QUEUE_MAX)
@@ -330,7 +385,8 @@ class PersistentPiperSession:
             self.cfg, json_input=True, command_prefix=self._command_prefix
         )
         try:
-            self._process = self._popen_factory(
+            self._process, self._session_id = _start_piper(
+                self._popen_factory,
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -358,9 +414,16 @@ class PersistentPiperSession:
             self._teardown()
             raise
 
+    def request_shutdown(self) -> None:
+        """Wake a synthesizer holding _lock, so close needn't wait for the model timeout."""
+        self._shutdown.set()
+        with self._ready:
+            self._ready.notify_all()
+
     def close(self, *, timeout: float = TEARDOWN_TIMEOUT_SECONDS) -> None:
         """Stop only this session's process; never touch a foreign pid."""
 
+        self.request_shutdown()
         with self._lock:
             self._closed = True
             self._teardown(timeout=timeout)
@@ -374,7 +437,9 @@ class PersistentPiperSession:
         """
 
         process = self._process
+        session_id = self._session_id
         self._process = None
+        self._session_id = None
         deadline = time.monotonic() + max(0.1, timeout)
 
         def remaining() -> float:
@@ -394,11 +459,14 @@ class PersistentPiperSession:
                     process.wait(timeout=min(0.25, remaining()))
                 except subprocess.TimeoutExpired:
                     try:
-                        process.terminate()
+                        if session_id is not None:
+                            _kill_piper(process, session_id)
+                        else:
+                            process.terminate()
                         process.wait(timeout=min(0.5, remaining()))
                     except subprocess.TimeoutExpired:
                         try:
-                            process.kill()
+                            _kill_piper(process, session_id)
                             process.wait(timeout=remaining())
                         except (OSError, subprocess.TimeoutExpired):
                             pass
@@ -555,7 +623,7 @@ class PersistentPiperSession:
                     # A late reply for a discarded sentence is dropped, never
                     # reused as this sentence's acknowledgement.
                 process = self._process
-                if process is None or self._closed:
+                if process is None or self._closed or self._shutdown.is_set():
                     raise PiperSessionError("piper session is no longer running")
                 if process.poll() is not None:
                     code = process.returncode
@@ -573,6 +641,8 @@ class PersistentPiperSession:
         previous = None
         interval = WAV_INITIAL_POLL_SECONDS
         while True:
+            if self._shutdown.is_set():
+                raise PiperSessionError("piper session is closing")
             stamp = _wav_stamp(out_wav)
             if stamp is not None and stamp == previous:
                 result = _validate_wav(out_wav)
@@ -660,6 +730,12 @@ class PiperSessionFactory:
                 session.close()
             except PiperSessionError:  # pragma: no cover - defensive
                 pass
+
+    def request_shutdown(self) -> None:
+        with self._lock:
+            session = self._session
+        if isinstance(session, PersistentPiperSession):
+            session.request_shutdown()
 
     def close(self) -> None:
         self._drop_session()

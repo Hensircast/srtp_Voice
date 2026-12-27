@@ -4,14 +4,14 @@ import queue
 import tempfile
 import threading
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil, isfinite
 from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Iterator
 
 from .asr import ASRAdapter
-from .audio_io import _quantile, write_pcm16_wav
+from .audio_io import PCM16FrameResampler, _quantile, device_options, open_at_input_rate, write_pcm16_wav
 from .config import AppConfig
 from .streaming import AudioChunk, TextChunk
 from .utils import close_quietly, require_int, require_positive_seconds
@@ -95,6 +95,8 @@ class MicrophoneFrameStream:
         queue_maxsize: int = 32,
         turn_id: str = "",
         sounddevice_module: Any | None = None,
+        device: int | str | None = None,
+        input_rate: int | str | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.sample_rate = sample_rate
@@ -107,6 +109,8 @@ class MicrophoneFrameStream:
             clock=clock,
         )
         self._sounddevice = sounddevice_module
+        self.device = device
+        self.input_rate = input_rate
         self._stream: Any | None = None
         self._stopped = threading.Event()
         self.callback_calls = 0
@@ -125,20 +129,25 @@ class MicrophoneFrameStream:
                 ) from exc
             self._sounddevice = sounddevice_module
         self._stopped.clear()
-        self._stream = self._sounddevice.RawInputStream(
-            samplerate=self.sample_rate,
-            channels=1,
-            dtype="int16",
-            blocksize=self.frame_samples,
-            callback=self._callback,
+
+        def start_at(rate):
+            stream = self._sounddevice.RawInputStream(
+                samplerate=rate, channels=1, dtype="int16",
+                blocksize=ceil(self.frame_samples * rate / self.sample_rate),
+                callback=self._callback, **device_options(self.device),
+            )
+            self.frames.sample_rate = rate
+            try:
+                stream.start()
+            except BaseException:
+                self.frames.sample_rate = self.sample_rate
+                close_quietly(stream)
+                raise
+            return stream
+
+        self._stream = open_at_input_rate(
+            self._sounddevice, self.sample_rate, self.input_rate, self.device, start_at
         )
-        try:
-            self._stream.start()
-        except BaseException:
-            # __exit__ is not called when __enter__ fails.
-            close_quietly(self._stream)
-            self._stream = None
-            raise
 
     def stop(self) -> None:
         stream, self._stream = self._stream, None
@@ -153,13 +162,20 @@ class MicrophoneFrameStream:
             self._stopped.set()
 
     def chunks(self, *, timeout: float = 0.1) -> Iterator[AudioChunk]:
+        converter = PCM16FrameResampler(self.frames.sample_rate, self.sample_rate, self.frame_samples)
+        sequence = 0
         while not self._stopped.is_set() or not self.frames.empty:
             try:
                 chunk = self.frames.get(timeout=timeout)
             except queue.Empty:
                 continue
             try:
-                yield chunk
+                if chunk.sample_rate == self.sample_rate:
+                    yield chunk
+                else:
+                    for frame in converter.feed(chunk.pcm16):
+                        yield replace(chunk, pcm16=frame, sample_rate=self.sample_rate, sequence_id=sequence)
+                        sequence += 1
             finally:
                 self.frames.task_done()
 

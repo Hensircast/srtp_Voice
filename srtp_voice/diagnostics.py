@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import importlib
+import os
 import platform
+import re
 import shutil
 import sys
+from ctypes.util import find_library
 from pathlib import Path
 from typing import Any
 
 from .config import AppConfig
+from .piper_session import resolve_piper_executable
 from .ser import SenseVoiceSERBackend
+from .serial_out import linux_serial_devices, serial_permission_hint, serial_permissions
 
 
 def _error_context(exc: Exception, limit: int = 240) -> str:
@@ -136,6 +141,73 @@ def _path_diagnostic(path: Path | None, *, probe: bool = True) -> dict[str, Any]
     return {"path": str(path), "exists": path.exists(), "probed": True}
 
 
+def _read_linux_text(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _linux_groups() -> dict[str, bool]:
+    groups = dict.fromkeys(("audio", "dialout", "uucp"), False)
+    try:
+        import grp
+
+        gids = {*os.getgroups(), os.getegid()}
+    except (ImportError, AttributeError, OSError):
+        return groups
+    for name in groups:
+        try:
+            groups[name] = grp.getgrnam(name).gr_gid in gids
+        except (KeyError, OSError):
+            pass
+    return groups
+
+
+def _library_found(name: str) -> bool:
+    try:
+        return bool(find_library(name))
+    except (OSError, ValueError):
+        return False
+
+
+def _linux_diagnostics(piper: Path, *, probe_paths: bool) -> dict[str, Any]:
+    if platform.system() != "Linux":
+        return {"applicable": False}
+    distro = {}
+    for line in _read_linux_text("/etc/os-release").splitlines():
+        key, _, value = line.partition("=")
+        value = value.strip().strip("'\"")
+        if key in {"ID", "VERSION_ID"} and re.fullmatch(r"[a-zA-Z0-9._-]{1,40}", value):
+            distro[key] = value
+    runtime = os.getenv("XDG_RUNTIME_DIR")
+    cards = _read_linux_text("/proc/asound/cards")
+    audio = {
+        "pipewire": bool(shutil.which("pw-cli") or
+                         (runtime and os.path.exists(os.path.join(runtime, "pipewire-0")))),
+        "pulseaudio": bool(os.getenv("PULSE_SERVER") or shutil.which("pactl")),
+        "alsa_cards": len(re.findall(r"(?m)^[ \t]*[0-9]+[ \t]+\[", cards)),
+        "xdg_runtime_dir_set": bool(runtime),
+    }
+    libraries = {
+        "portaudio": _library_found("portaudio"),
+        "sndfile": _library_found("sndfile"),
+        "espeak_ng": bool(shutil.which("espeak-ng") or
+                          os.path.isdir("/usr/share/espeak-ng-data") or
+                          any(Path("/usr/lib").glob("*/espeak-ng-data"))),
+    }
+    return {
+        "applicable": True,
+        "arch": platform.machine(),
+        "distro": distro,
+        "audio_stack": audio,
+        "shared_libraries": libraries,
+        "groups": _linux_groups(),
+        "serial_ports": [serial_permissions(dev) for dev in linux_serial_devices()],
+        "piper_executable_x_ok": os.access(piper, os.X_OK) if probe_paths and piper.is_file() else None,
+    }
+
+
 def collect_diagnostics(cfg: AppConfig, *, probe_paths: bool = True) -> dict[str, Any]:
     """Collect read-only platform, backend, path, and audio diagnostics.
 
@@ -146,7 +218,14 @@ def collect_diagnostics(cfg: AppConfig, *, probe_paths: bool = True) -> dict[str
     """
 
     ffmpeg = shutil.which("ffmpeg")
+    piper = Path(cfg.tts_piper_exe)
+    if probe_paths:
+        try:
+            piper = resolve_piper_executable(cfg)
+        except OSError:
+            pass  # Keep the configured location to report a missing executable.
     return {
+        "linux": _linux_diagnostics(piper, probe_paths=probe_paths),
         "system": {
             "os": platform.system(),
             "platform": platform.platform(),
@@ -164,7 +243,7 @@ def collect_diagnostics(cfg: AppConfig, *, probe_paths: bool = True) -> dict[str
         },
         "paths": {
             "ser_model": _path_diagnostic(_ser_model_path(cfg), probe=probe_paths),
-            "piper_executable": _path_diagnostic(Path(cfg.tts_piper_exe), probe=probe_paths),
+            "piper_executable": _path_diagnostic(piper, probe=probe_paths),
             "piper_model": _path_diagnostic(Path(cfg.tts_piper_model), probe=probe_paths),
         },
         "ffmpeg": {
@@ -175,23 +254,56 @@ def collect_diagnostics(cfg: AppConfig, *, probe_paths: bool = True) -> dict[str
     }
 
 
+def safe_version(value: Any) -> str | int | None:
+    if type(value) is int or (isinstance(value, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value)):
+        return value
+    return None
+
+
 def _print_dependency(label: str, data: dict[str, Any]) -> None:
     status = data["status"].upper()
     if data["status"] == "ok":
-        print(f"[{status}] {label}: version={data.get('version')}")
+        print(f"[{status}] {label}: version={safe_version(data.get('version'))}")
     else:
-        print(f"[{status}] {label}: {data.get('error')}")
+        print(f"[{status}] {label}: unavailable")
 
 
 def _print_device(label: str, data: dict[str, Any]) -> None:
     status = data["status"].upper()
     if data["status"] == "ok":
         print(
-            f"[{status}] {label}: index={data['index']}, name={data['name']}, "
+            f"[{status}] {label}: index={safe_version(data['index'])}, "
             f"channels={data['channels']}, sample_rate={data['sample_rate']}"
         )
     else:
-        print(f"[{status}] {label}: index={data.get('index')}, {data.get('error')}")
+        print(f"[{status}] {label}: unavailable. Check --list-audio-devices.")
+
+
+def _print_linux(linux: dict[str, Any], ffmpeg_ok: bool) -> None:
+    distro, stack = linux["distro"], linux["audio_stack"]
+    libraries, groups = linux["shared_libraries"], linux["groups"]
+    print(f"[INFO] Linux: {distro.get('ID', '?')} {distro.get('VERSION_ID', '?')} {linux['arch']}")
+    print(f"[INFO] PipeWire={stack['pipewire']} PulseAudio={stack['pulseaudio']} "
+          f"ALSA cards={stack['alsa_cards']} XDG_RUNTIME_DIR set={stack['xdg_runtime_dir_set']}")
+    print(f"[INFO] PortAudio={libraries['portaudio']} libsndfile={libraries['sndfile']} "
+          f"espeak-ng={libraries['espeak_ng']} Piper executable={linux['piper_executable_x_ok']}")
+    print(f"[INFO] Groups: audio={groups['audio']} dialout={groups['dialout']} uucp={groups['uucp']}")
+    print(f"[INFO] Serial ports: {len(linux['serial_ports'])}")
+    for port in linux["serial_ports"]:
+        print(f"  {port['device']} read={port['readable']} write={port['writable']}")
+    if not stack["xdg_runtime_dir_set"]:
+        print("[HINT] For headless SSH, check the logged-in user's audio session and XDG_RUNTIME_DIR.")
+    if not (libraries["portaudio"] and libraries["sndfile"] and ffmpeg_ok):
+        print("[HINT] Debian/Ubuntu: sudo apt install portaudio19-dev libsndfile1 ffmpeg")
+    if not libraries["espeak_ng"]:
+        print("[HINT] Check bundled espeak-ng-data or install espeak-ng if required by Piper.")
+    if linux["piper_executable_x_ok"] is False:
+        print("[HINT] Check TTS_PIPER_EXE and grant execute permission: chmod +x <piper-binary>")
+    hint = serial_permission_hint(linux["serial_ports"])
+    if hint:
+        print(f"[HINT] {hint}")
+    if hint or not groups["audio"]:
+        print("[HINT] If device access is denied on Debian/Ubuntu: sudo usermod -aG dialout,audio $USER")
 
 
 def print_diagnostics(data: dict[str, Any]) -> None:
@@ -203,39 +315,26 @@ def print_diagnostics(data: dict[str, Any]) -> None:
 
     print("=== SRTP Voice Diagnostics ===")
     print(f"[INFO] OS: {system['os']}")
-    print(f"[INFO] Platform: {system['platform']}")
     print(f"[INFO] Python: {system['python']}")
     print(f"[INFO] Sample rate: {config['sample_rate']} Hz")
-    print(f"[INFO] VAD: {config['vad_backend']}")
-    print(f"[INFO] ASR: {config['asr_backend']} / {config['asr_model']}")
-    print(
-        f"[INFO] SER: {config['ser_backend']} / "
-        f"{paths['ser_model']['path'] or '<not configured>'} "
-        f"(exists={paths['ser_model']['exists']})"
-    )
-    print(f"[INFO] LLM: {config['llm_backend']} / {config['llm_model']}")
-    print(f"[INFO] TTS: {config['tts_backend']}")
-    print(
-        f"[INFO] Piper executable: {paths['piper_executable']['path']} "
-        f"(exists={paths['piper_executable']['exists']})"
-    )
-    print(
-        f"[INFO] Piper model: {paths['piper_model']['path']} "
-        f"(exists={paths['piper_model']['exists']})"
-    )
+    # The internal path records are also used by doctor. Print only facts,
+    # never configured paths, arbitrary model IDs, device names or exception text.
+    known = {"energy", "mock", "faster_whisper", "heuristic", "sensevoice",
+             "ollama", "lmstudio", "piper", "edge_tts"}
+    for component in ("vad", "asr", "ser", "llm", "tts"):
+        backend = config[f"{component}_backend"]
+        print(f"[INFO] {component.upper()}: {backend if backend in known else '<custom>'}")
+    for label, key in (("SER model", "ser_model"), ("Piper executable", "piper_executable"),
+                       ("Piper model", "piper_model")):
+        print(f"[INFO] {label}: exists={paths[key]['exists']}")
     ffmpeg = data["ffmpeg"]
-    print(f"[{ffmpeg['status'].upper()}] FFmpeg: {ffmpeg['path'] or 'not found'}")
+    print(f"[{ffmpeg['status'].upper()}] FFmpeg: {'found' if ffmpeg['path'] else 'not found'}")
     _print_dependency("sounddevice", audio["sounddevice"])
     _print_dependency("soundfile", audio["soundfile"])
 
-    portaudio = audio["portaudio"]
-    if portaudio["status"] == "ok":
-        print(
-            f"[OK] PortAudio: version={portaudio['version']}, "
-            f"text={portaudio['text']}"
-        )
-    else:
-        print(f"[WARNING] PortAudio: {portaudio['error']}")
+    _print_dependency("PortAudio", audio["portaudio"])
 
     _print_device("Default input device", audio["default_input"])
     _print_device("Default output device", audio["default_output"])
+    if data.get("linux", {}).get("applicable"):
+        _print_linux(data["linux"], bool(ffmpeg["path"]))

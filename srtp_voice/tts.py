@@ -93,6 +93,10 @@ class TTSAdapter:
             self._warmup_done = True
             return True
 
+    def request_shutdown(self) -> None:
+        if self._streaming_session is not None:
+            self._streaming_session.request_shutdown()
+
     def close(self) -> None:
         """Release any persistent piper process owned by this adapter."""
 
@@ -188,10 +192,10 @@ class TTSAdapter:
         if not clean_text:
             raise ValueError("piper TTS text must not be empty")
 
-        exe = self.cfg.tts_piper_exe
         model = self.cfg.tts_piper_model
         json_input = self.cfg.tts_piper_use_json_input
         cmd = _piper_command(self.cfg, json_input, windows=is_windows_platform(), output=out_wav)
+        exe = cmd[0]
 
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         if out_wav.exists():

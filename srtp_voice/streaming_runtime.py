@@ -267,6 +267,7 @@ class StreamingResponseRuntime:
                 queue_maxsize=cfg.stream_tts_queue_size,
                 temp_parent=temp_parent,
                 player=player,
+                output_device=cfg.audio_output_device,
                 playback_enabled=playback_enabled,
                 on_audio_ready=self._on_audio_ready,
                 on_first_audio_byte=self._on_first_audio_byte,
@@ -613,6 +614,8 @@ class StreamingResponseRuntime:
                 return
             self._closed = True
             try:
+                if not drain and self.tts is not self._caller_tts and isinstance(self.tts, TTSAdapter):
+                    self.tts.request_shutdown()
                 self.cancel_current(reason="runtime_closed")
             finally:
                 try:
@@ -766,6 +769,8 @@ def capture_streaming_microphone(
         queue_maxsize=cfg.stream_audio_queue_size,
         turn_id=handle.turn_id,
         sounddevice_module=sounddevice_module,
+        device=cfg.audio_input_device,
+        input_rate=cfg.audio_input_sample_rate,
     )
     max_frames = max(1, ceil(cfg.max_record_seconds * 1000 / cfg.frame_ms))
     completed_pcm16: bytes | None = None

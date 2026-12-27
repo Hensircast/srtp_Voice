@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import argparse
+import signal
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
 from srtp_voice.audio_io import (
     NoSpeechDetectedError,
+    device_options,
+    list_audio_devices,
     make_dummy_wav,
     play_wav,
     record_from_mic,
     record_until_silence,
 )
 from srtp_voice.asr import ASRAdapter
-from srtp_voice.config import AppConfig
+from srtp_voice.config import AppConfig, parse_audio_device
 from srtp_voice.diagnostics import collect_diagnostics, print_diagnostics
 from srtp_voice.emotion_state import EmotionStateSmoother
 from srtp_voice.lip_sync import build_energy_lip_sync
@@ -46,6 +51,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--record-seconds", type=float, default=5.0, help="mic 模式固定录音时长")
     parser.add_argument("--no-play", action="store_true", help="只生成回复音频，不播放")
     parser.add_argument("--diagnose", action="store_true", help="只输出平台、依赖和音频设备诊断，然后退出")
+    parser.add_argument("--list-audio-devices", action="store_true", help="列出音频设备、声道与默认采样率后退出")
+    parser.add_argument("--input-device", type=parse_audio_device, help="麦克风设备索引或名称子串")
+    parser.add_argument("--output-device", type=parse_audio_device, help="播放设备索引或名称子串")
     parser.add_argument("--continuous", action="store_true", help="在 vad 或 mic 模式下常驻当前进程并连续执行多轮交互")
     parser.add_argument("--streaming", action="store_true", help="启用 V1.8 流式 LLM、按句 TTS、时延指标；mic/vad 同时启用流式输入")
     return parser.parse_args()
@@ -138,7 +146,10 @@ def run_one_turn(
     elif args.mode == "mic":
         print(f"[1/9] 麦克风固定录音 {args.record_seconds:.1f}s -> {turn_audio}")
         fsm.set(DialogueStage.LISTENING)
-        record_from_mic(turn_audio, seconds=args.record_seconds, sample_rate=cfg.sample_rate)
+        options = device_options(cfg.audio_input_device)
+        if cfg.audio_input_sample_rate is not None:
+            options["input_rate"] = cfg.audio_input_sample_rate
+        record_from_mic(turn_audio, seconds=args.record_seconds, sample_rate=cfg.sample_rate, **options)
     elif args.mode == "file":
         turn_audio = _file_input(args, fsm)
     else:
@@ -198,7 +209,7 @@ def run_one_turn(
 
     print("[9/9] 播放/输出，结束后回到 Idle")
     if not args.no_play:
-        play_wav(reply_audio)
+        play_wav(reply_audio, **device_options(cfg.audio_output_device))
     else:
         print("      --no-play 已启用，跳过播放")
     _return_idle(fsm, state_file)
@@ -416,124 +427,155 @@ def _maybe_enable_llm_http_reuse(
     return bool(enable())
 
 
+@contextmanager
+def _graceful_shutdown_signals():
+    """Let the existing Ctrl+C path handle a service stop. Never perform I/O in a handler."""
+    previous = {}
+    stopping = False
+
+    def interrupt(signum, frame):
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGTERM", "SIGHUP"):
+                sig = getattr(signal, name, None)
+                if sig is not None:
+                    previous[sig] = signal.signal(sig, interrupt)
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def main() -> None:
     args = parse_args()
+    if getattr(args, "list_audio_devices", False):
+        list_audio_devices()
+        return
+    cfg = AppConfig.from_env()
+    if getattr(args, "input_device", None) is not None:
+        cfg.audio_input_device = args.input_device
+    if getattr(args, "output_device", None) is not None:
+        cfg.audio_output_device = args.output_device
     if bool(getattr(args, "diagnose", False)):
-        cfg = AppConfig.from_env()
         print_diagnostics(collect_diagnostics(cfg))
         return
+    with _graceful_shutdown_signals():
+        continuous = bool(getattr(args, "continuous", False))
+        streaming = bool(getattr(args, "streaming", False))
+        if continuous and args.mode not in {"vad", "mic"}:
+            raise ValueError("--continuous 仅支持 --mode vad 或 --mode mic")
 
-    continuous = bool(getattr(args, "continuous", False))
-    streaming = bool(getattr(args, "streaming", False))
-    if continuous and args.mode not in {"vad", "mic"}:
-        raise ValueError("--continuous 仅支持 --mode vad 或 --mode mic")
+        ensure_dir(cfg.output_dir)
 
-    cfg = AppConfig.from_env()
-    ensure_dir(cfg.output_dir)
+        user_audio = cfg.output_dir / "user_input.wav"
+        reply_audio = cfg.output_dir / "reply.wav"
+        action_file = cfg.output_dir / "last_action.json"
+        serial_packet_file = cfg.output_dir / "serial_packet.json"
+        state_file = cfg.output_dir / "last_state.json"
+        streaming_metrics_file = cfg.output_dir / "streaming_metrics.json"
+        streaming_events_file = cfg.output_dir / "streaming_events.json"
 
-    user_audio = cfg.output_dir / "user_input.wav"
-    reply_audio = cfg.output_dir / "reply.wav"
-    action_file = cfg.output_dir / "last_action.json"
-    serial_packet_file = cfg.output_dir / "serial_packet.json"
-    state_file = cfg.output_dir / "last_state.json"
-    streaming_metrics_file = cfg.output_dir / "streaming_metrics.json"
-    streaming_events_file = cfg.output_dir / "streaming_events.json"
-
-    fsm = DialogueStateMachine()
-    print(f"[CONFIG] LLM={cfg.llm_backend}/{cfg.llm_model}, fallback={str(cfg.llm_fallback_to_mock).lower()}")
-    print(
-        "[CONFIG] "
-        f"VAD={cfg.vad_backend}, threshold={cfg.vad_threshold}, min_speech_ms={cfg.min_speech_ms}"
-    )
-    print("[0/9] 初始化语音交互状态机：Idle / Listening / Thinking / Speaking")
-    fsm.set(DialogueStage.IDLE)
-
-    streaming_runtime: StreamingResponseRuntime | None = None
-    generator: StrategyGenerator | None = None
-    try:
-        ser = SpeechEmotionRecognizer(cfg)
-        if cfg.ser_backend.strip().lower() == "sensevoice":
-            print("[INIT] 正在预加载 SenseVoice SER 模型")
-            ser.warmup()
-            if ser.backend_name == "sensevoice":
-                print("[INIT] SenseVoice SER 模型加载完成")
-            else:
-                print("[INIT] SenseVoice SER 预加载失败，已启用 heuristic fallback")
-
-        needs_asr = not args.text and args.mode in {"mic", "vad", "file"}
-        asr = ASRAdapter(cfg) if needs_asr else None
-        generator = StrategyGenerator(cfg)
-        _maybe_enable_llm_http_reuse(cfg, generator, streaming=streaming)
-        tts = TTSAdapter(cfg)
-        smoother = EmotionStateSmoother(
-            cfg.state_file,
-            alpha=cfg.emotion_smooth_alpha,
-            decay_half_life_seconds=cfg.emotion_decay_half_life_seconds,
-            max_step=cfg.emotion_max_step,
+        fsm = DialogueStateMachine()
+        print(f"[CONFIG] LLM={cfg.llm_backend}/{cfg.llm_model}, fallback={str(cfg.llm_fallback_to_mock).lower()}")
+        print(
+            "[CONFIG] "
+            f"VAD={cfg.vad_backend}, threshold={cfg.vad_threshold}, min_speech_ms={cfg.min_speech_ms}"
         )
-        memory = JsonMemory(cfg.memory_file, max_turns=cfg.max_history_turns)
+        print("[0/9] 初始化语音交互状态机：Idle / Listening / Thinking / Speaking")
+        fsm.set(DialogueStage.IDLE)
 
-        if streaming:
-            def stream_event_sink(event: StreamEvent) -> None:
-                if event.event_type == StreamEventType.LLM_TOKEN:
-                    print(str(event.payload.get("text", "")), end="", flush=True)
-                elif event.event_type == StreamEventType.ASR_PARTIAL:
-                    print(f"      [ASR partial] {event.payload.get('text', '')}")
-
-            streaming_runtime = _initialize_streaming_runtime(
-                cfg,
-                generator,
-                tts,
-                event_sink=stream_event_sink,
-                playback_enabled=not args.no_play,
-            )
-            print(
-                "[CONFIG] V1.8 streaming=enabled, "
-                f"audio_queue={cfg.stream_audio_queue_size}, "
-                f"tts_queue={cfg.stream_tts_queue_size}, "
-                f"barge_in={str(cfg.stream_barge_in_enabled).lower()}"
-            )
-
-        turn_args = dict(
-            args=args, cfg=cfg, continuous=continuous, fsm=fsm, ser=ser, asr=asr,
-            smoother=smoother, memory=memory, user_audio=user_audio, reply_audio=reply_audio,
-            action_file=action_file, serial_packet_file=serial_packet_file, state_file=state_file,
-        )
-        turn_number = 1
-        _maybe_warmup_streaming(cfg, streaming_runtime)
-        while True:
-            print(f"[TURN {turn_number}] 开始监听")
-            if streaming:
-                if streaming_runtime is None:  # pragma: no cover
-                    raise RuntimeError("streaming runtime was not initialized")
-                run_one_streaming_turn(
-                    **turn_args, runtime=streaming_runtime,
-                    metrics_file=streaming_metrics_file, events_file=streaming_events_file,
-                )
-            else:
-                run_one_turn(**turn_args, generator=generator, tts=tts)
-            if not continuous:
-                break
-            turn_number += 1
-    except KeyboardInterrupt:
-        if streaming_runtime is not None:
-            streaming_runtime.cancel_current(reason="keyboard_interrupt")
-            _save_stream_logs(
-                streaming_runtime.controller, streaming_metrics_file, streaming_events_file, cancelled=True
-            )
-        _return_idle(fsm, state_file)
-        print("\n已收到 Ctrl+C，状态机已回到 Idle，程序正常退出")
-    finally:
+        streaming_runtime: StreamingResponseRuntime | None = None
+        generator: StrategyGenerator | None = None
         try:
+            ser = SpeechEmotionRecognizer(cfg)
+            if cfg.ser_backend.strip().lower() == "sensevoice":
+                print("[INIT] 正在预加载 SenseVoice SER 模型")
+                ser.warmup()
+                if ser.backend_name == "sensevoice":
+                    print("[INIT] SenseVoice SER 模型加载完成")
+                else:
+                    print("[INIT] SenseVoice SER 预加载失败，已启用 heuristic fallback")
+
+            needs_asr = not args.text and args.mode in {"mic", "vad", "file"}
+            asr = ASRAdapter(cfg) if needs_asr else None
+            generator = StrategyGenerator(cfg)
+            _maybe_enable_llm_http_reuse(cfg, generator, streaming=streaming)
+            tts = TTSAdapter(cfg)
+            smoother = EmotionStateSmoother(
+                cfg.state_file,
+                alpha=cfg.emotion_smooth_alpha,
+                decay_half_life_seconds=cfg.emotion_decay_half_life_seconds,
+                max_step=cfg.emotion_max_step,
+            )
+            memory = JsonMemory(cfg.memory_file, max_turns=cfg.max_history_turns)
+
+            if streaming:
+                def stream_event_sink(event: StreamEvent) -> None:
+                    if event.event_type == StreamEventType.LLM_TOKEN:
+                        print(str(event.payload.get("text", "")), end="", flush=True)
+                    elif event.event_type == StreamEventType.ASR_PARTIAL:
+                        print(f"      [ASR partial] {event.payload.get('text', '')}")
+
+                streaming_runtime = _initialize_streaming_runtime(
+                    cfg,
+                    generator,
+                    tts,
+                    event_sink=stream_event_sink,
+                    playback_enabled=not args.no_play,
+                )
+                print(
+                    "[CONFIG] V1.8 streaming=enabled, "
+                    f"audio_queue={cfg.stream_audio_queue_size}, "
+                    f"tts_queue={cfg.stream_tts_queue_size}, "
+                    f"barge_in={str(cfg.stream_barge_in_enabled).lower()}"
+                )
+
+            turn_args = dict(
+                args=args, cfg=cfg, continuous=continuous, fsm=fsm, ser=ser, asr=asr,
+                smoother=smoother, memory=memory, user_audio=user_audio, reply_audio=reply_audio,
+                action_file=action_file, serial_packet_file=serial_packet_file, state_file=state_file,
+            )
+            turn_number = 1
+            _maybe_warmup_streaming(cfg, streaming_runtime)
+            while True:
+                print(f"[TURN {turn_number}] 开始监听")
+                if streaming:
+                    if streaming_runtime is None:  # pragma: no cover
+                        raise RuntimeError("streaming runtime was not initialized")
+                    run_one_streaming_turn(
+                        **turn_args, runtime=streaming_runtime,
+                        metrics_file=streaming_metrics_file, events_file=streaming_events_file,
+                    )
+                else:
+                    run_one_turn(**turn_args, generator=generator, tts=tts)
+                if not continuous:
+                    break
+                turn_number += 1
+        except KeyboardInterrupt as exc:
+            source = str(exc) if str(exc) in {"SIGTERM", "SIGHUP"} else "Ctrl+C"
             if streaming_runtime is not None:
-                streaming_runtime.close(drain=False)
+                streaming_runtime.cancel_current(reason="keyboard_interrupt" if source == "Ctrl+C" else source.lower())
+                _save_stream_logs(
+                    streaming_runtime.controller, streaming_metrics_file, streaming_events_file, cancelled=True
+                )
+            _return_idle(fsm, state_file)
+            print(f"\n已收到 {source}，状态机已回到 Idle，程序正常退出")
         finally:
-            # main owns this generator; the runtime only borrows it. Its own
-            # failure must never stop the pooled session from being released.
-            if generator is not None:
-                close_generator = getattr(generator, "close", None)
-                if callable(close_generator):
-                    close_generator()
+            try:
+                if streaming_runtime is not None:
+                    streaming_runtime.close(drain=False)
+            finally:
+                # main owns this generator; the runtime only borrows it. Its own
+                # failure must never stop the pooled session from being released.
+                if generator is not None:
+                    close_generator = getattr(generator, "close", None)
+                    if callable(close_generator):
+                        close_generator()
 
 
 if __name__ == "__main__":

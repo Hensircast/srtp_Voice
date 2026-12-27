@@ -40,8 +40,9 @@ except Exception:  # noqa: BLE001 - reported as a safe category later
 
 _PARSER_MISSING = Requirement is None or canonicalize_name is None or Version is None
 
-from srtp_voice.config import AppConfig
-from srtp_voice.diagnostics import collect_diagnostics
+from srtp_voice.config import AppConfig, default_piper_executable
+from srtp_voice.diagnostics import collect_diagnostics, safe_version
+from srtp_voice.piper_session import resolve_piper_executable
 
 from .workbench import PROJECT_ROOT, resolve_project_path, sanitize_text
 
@@ -401,12 +402,39 @@ def summarize_audio(diagnostics: Mapping[str, Any]) -> dict[str, Any]:
         if name.startswith("default_"):
             item["present"] = status == OK
         else:
-            item["version"] = entry.get("version")
+            item["version"] = safe_version(entry.get("version"))
             if name != "portaudio":
                 item["present"] = bool(entry.get("available"))
         summary[name] = item
         if status == WARNING:
             summary["status"] = WARNING
+    return summary
+
+
+def summarize_linux(diagnostics: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Project only known flags and counts. Drop device paths, identifiers and arbitrary text."""
+    linux = diagnostics.get("linux") if isinstance(diagnostics, Mapping) else None
+    if not isinstance(linux, Mapping) or linux.get("applicable") is not True:
+        return {"applicable": False}
+    summary = {"applicable": True}
+    for section, keys in (
+        ("audio_stack", ("pipewire", "pulseaudio", "xdg_runtime_dir_set")),
+        ("shared_libraries", ("portaudio", "sndfile", "espeak_ng")),
+        ("groups", ("audio", "dialout", "uucp")),
+    ):
+        values = linux.get(section)
+        if isinstance(values, Mapping):
+            summary.update({key: values.get(key) is True for key in keys})
+            if section == "audio_stack":
+                cards = values.get("alsa_cards")
+                summary["alsa_cards"] = cards if type(cards) is int and cards >= 0 else 0
+    ports = linux.get("serial_ports")
+    if isinstance(ports, list):
+        summary["serial_ports"] = len(ports)
+        summary["serial_read_write"] = sum(
+            isinstance(port, Mapping) and port.get("readable") is True and port.get("writable") is True
+            for port in ports
+        )
     return summary
 
 
@@ -428,9 +456,15 @@ def _model_reports(
     root: Path,
     diagnostics: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
+    piper = cfg.tts_piper_exe
+    if root == PROJECT_ROOT and piper == default_piper_executable():
+        try:
+            piper = resolve_piper_executable(cfg)
+        except OSError:
+            pass
     models = {
         "piper_model": describe_path(cfg.tts_piper_model, root),
-        "piper_executable": describe_path(cfg.tts_piper_exe, root),
+        "piper_executable": describe_path(piper, root),
     }
     paths = diagnostics.get("paths") if isinstance(diagnostics, Mapping) else None
     ser_entry = paths.get("ser_model") if isinstance(paths, Mapping) else None
@@ -519,6 +553,7 @@ def collect_doctor_report(
         "python": python,
         "dependencies": {"base": base, "optional": optional},
         "audio": audio,
+        "linux": summarize_linux(diagnostics),
         "models": models,
         "disk": disk,
         "online": online_report,
@@ -554,6 +589,10 @@ def render_report(report: Mapping[str, Any]) -> str:
                 f"  {key}: status={entry.get('status')} "
                 f"version={entry.get('version')} present={entry.get('present')}"
             )
+    linux = report.get("linux", {})
+    if linux.get("applicable"):
+        lines.append("-- Linux --")
+        lines.append("  " + " ".join(f"{key}={value}" for key, value in linux.items() if key != "applicable"))
     lines.append("-- model files --")
     for name, entry in report["models"].items():
         lines.append(

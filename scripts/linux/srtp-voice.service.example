@@ -1,0 +1,23 @@
+# User service. Configure .env and test audio plus real ASR/TTS backends first.
+# Copy to ~/.config/systemd/user/srtp-voice.service and edit WorkingDirectory.
+# systemctl --user daemon-reload
+# systemctl --user enable --now srtp-voice.service
+# journalctl --user -u srtp-voice.service -f
+# systemctl --user disable --now srtp-voice.service
+[Unit]
+Description=SRTP Voice Assistant
+After=sound.target pipewire.service pulseaudio.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/srtp_Voice
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/env bash scripts/linux/run.sh --mode vad --streaming --continuous
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

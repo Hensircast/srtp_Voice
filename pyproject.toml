@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "srtp-voice"
+version = "2.0.0"
+description = "Voice interaction, emotion recognition and speech synthesis for the SRTP robot"
+requires-python = ">=3.11"
+dependencies = [
+    "sounddevice>=0.4.6",
+    "soundfile>=0.12.1",
+    "requests>=2.31.0",
+    "python-dotenv>=1.0.0",
+    "pyserial>=3.5",
+    "edge-tts>=6.1.10",
+]
+
+[project.optional-dependencies]
+asr = ["faster-whisper"]
+ser = ["funasr", "torchaudio"]
+dev = ["pytest>=9"]
+
+[project.scripts]
+srtp-voice = "main:main"
+
+[tool.setuptools]
+packages = ["srtp_voice"]
+py-modules = ["main"]
