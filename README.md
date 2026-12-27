@@ -1,4 +1,6 @@
-# SRTP 表情机器人语音交互项目（V1.8）
+# SRTP 表情机器人语音交互项目（V2.0.0）
+
+**V2.0.0 全面优化与 Linux 进阶适配**：[版本发布说明](docs/releases/v2.0.0.md) · [变更日志](CHANGELOG.md) · [Linux 进阶适配与部署指南](docs/LINUX_GUIDE.md)。
 
 开发与恢复入口：[工作台与协作工具](docs/development/WORKBENCH.md)、[当前断点](docs/development/WORK_CHECKPOINT.md)、[项目协作规则](AGENTS.md)。工具建设与语音性能实测分开验收，离线测试不等同于真实设备部署通过。
 
@@ -99,13 +101,19 @@ python -m pip install -r requirements-asr.txt
 python -m pip install -r requirements-ser.txt
 ```
 
-运行只读诊断：
+运行只读诊断或一键部署脚本：
 
 ```bash
+# 一键部署与检查脚本（详见 docs/LINUX_GUIDE.md）
+bash scripts/linux/setup.sh --check-only
+bash scripts/linux/setup.sh
+
+# 列出可用音频设备与深度诊断
+python main.py --list-audio-devices
 python main.py --diagnose
 ```
 
-PortAudio、libsndfile 和 FFmpeg 由 Ubuntu 系统包提供。CI 不需要真实模型或音频设备，因此 CI workflow 不执行上述 `apt` 安装。本项目尚无 WSL 或原生 Ubuntu 真实设备验证记录。
+PortAudio、libsndfile 和 FFmpeg 由 Ubuntu 系统包提供。CI 不需要真实模型或音频设备，因此 CI workflow 不执行上述 `apt` 安装。本项目已完成 `ubuntu-latest` 全量离线 CI 与 Linux 进阶适配测试，尚无 WSL 或原生 Ubuntu 真实设备验证记录。
 
 ## 4. 最小磁盘安装
 
@@ -227,7 +235,7 @@ SenseVoice 初始化使用本地模型、`disable_update=True` 和 `disable_pbar
 | `TTS_PIPER_ESPEAK_DATA` | 未设置 | 可选 espeak-ng-data 目录 |
 | `TTS_PIPER_EXTRA_ARGS` | 未设置 | 可选 Piper 参数；不能覆盖输出路径 |
 
-### 5.7 V1.8 流式配置
+### 5.7 V1.8 / V2.0 流式与低延迟配置
 
 | 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -238,8 +246,16 @@ SenseVoice 初始化使用本地模型、`disable_update=True` 和 `disable_pbar
 | `STREAM_SENTENCE_MAX_WAIT_SECONDS` | `0.8` | 已缓存文本的等待兜底；新 token 或流结束时检查 |
 | `STREAM_ASR_PARTIAL_INTERVAL_SECONDS` | `0.8` | faster-whisper PCM 快照 partial 的最小调度间隔 |
 | `STREAM_BARGE_IN_ENABLED` | `0` | 预留的自动语音打断安全开关；当前 CLI 不会据此自动开启回采环境下的 barge-in |
+| `STREAM_LLM_PRECHECK_TTL_SECONDS` | `0` | Ollama 目录预检缓存时间（秒，最大 `86400`）；`0` 为每轮预检，设如 `30` 减少热轮次 HTTP 往返 |
+| `STREAM_LLM_WARMUP` | `0` | 设为 `1` 时在首次监听前对 Ollama 做有界非致命预热，不写记忆/事件 |
+| `STREAM_PARALLEL_SER` | `1` | 流式麦克风模式下将轻量 `heuristic` SER 与 `asr_final` 并行重叠；`0` 恢复串行 |
+| `LLM_OLLAMA_KEEP_ALIVE` | 未设置 | 可选 Ollama 模型保活时长（如 `10m`），防止空闲卸载造成冷重载 |
+| `LLM_OLLAMA_THINK` | 未设置 | 可选 Ollama `think` 开关（如 `0` 关闭思考输出以降低首 token 延迟） |
+| `TTS_PIPER_RAW_STREAM` | `0` | 流式可选模式：`1` 使用 Piper `--output_raw` 首字节直出（每句单独进程，默认保持常驻） |
+| `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE` | 未设置 | 可选音频输入/输出设备索引或名称子串（见 `--list-audio-devices`） |
+| `AUDIO_INPUT_SAMPLE_RATE` | 未设置 | 留空直用 `SAMPLE_RATE`；设 `auto` 或 `48000`/`44100` 可在 Linux ALSA/USB 麦克风不支持 16 kHz 时自动重采样 |
 
-这些值只在 `--streaming` 路径使用。队列和指标窗口均有容量上限；默认同步路径不读取流式队列，也不改变原有 `generate()`、整段 WAV ASR/TTS 和串口 packet schema。
+这些值只在 `--streaming` 或对应设备适配路径使用。队列和指标窗口均有容量上限；默认同步路径不读取流式队列，也不改变原有 `generate()`、整段 WAV ASR/TTS 和串口 packet schema。
 
 ### 5.8 V1.6 韵律融合与状态衰减
 
@@ -285,7 +301,7 @@ ollama list
 | Windows | `tools/piper/piper.exe` |
 | Ubuntu 及其他非 Windows 平台 | `tools/piper/piper` |
 
-显式 `TTS_PIPER_EXE` 始终优先。`TTS_PIPER_MODEL` 可以使用项目相对路径，也可以使用当前平台原生绝对路径；不要把 Windows 路径复制到 Ubuntu，或反向混用。
+显式 `TTS_PIPER_EXE` 始终优先；在 Linux 等非 Windows 平台上若使用默认路径且 `tools/piper/piper` 不存在，会自动回退查找 `PATH`、`~/.local/bin/piper`、`/usr/local/bin/piper` 和 `/usr/bin/piper`（详见 [Linux 指南](docs/LINUX_GUIDE.md)）。`TTS_PIPER_MODEL` 可以使用项目相对路径，也可以使用当前平台原生绝对路径；不要把 Windows 路径复制到 Ubuntu，或反向混用。
 
 Ubuntu 上必须给二进制执行权限：
 
@@ -440,7 +456,7 @@ python .\main.py --diagnose
 python main.py --diagnose
 ```
 
-诊断会把依赖缺失、PortAudio 查询失败、没有默认输入/输出设备等情况标记为 warning，并保留简短异常类型和上下文。程序目前使用操作系统默认设备，没有麦克风或扬声器选择参数。
+诊断会把依赖缺失、PortAudio 查询失败、没有默认输入/输出设备等情况标记为 warning，并保留简短异常类型和上下文。如需指定麦克风或扬声器，可通过 `python main.py --list-audio-devices` 查看设备列表，并使用 `--input-device` / `--output-device` 或 `.env` 中的 `AUDIO_INPUT_DEVICE` / `AUDIO_OUTPUT_DEVICE` 进行选择；Linux 下如遇 ALSA/USB 采样率不兼容，可设置 `AUDIO_INPUT_SAMPLE_RATE=auto`。
 
 Ubuntu 缺少系统库时执行：
 
