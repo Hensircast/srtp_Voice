@@ -24,7 +24,6 @@ import hashlib
 import http.cookiejar
 import json
 import os
-import re
 import sys
 import time
 import urllib.error
@@ -35,20 +34,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .workbench import PROJECT_ROOT, PathEscapeError, resolve_project_path
+from .workbench import (
+    PROJECT_ROOT, SAFE_ID as _ID_PATTERN, PathEscapeError, resolve_project_path,
+    write_json_atomic as _write_json_atomic,
+)
 
 DEFAULT_BASE_URL = "http://127.0.0.1:3080"
-ALLOWED_METHODS: tuple[str, ...] = (
-    "session/list",
-    "session/projections",
-    "session/prompt",
-    "session/modelCatalog",
-)
 WRITE_METHODS: tuple[str, ...] = ("session/prompt",)
 LEDGER_RELATIVE = Path("outputs") / "workbench" / "dsh"
 TASK_FILE_ROOTS = ("docs", "outputs")
 MAX_TASK_FILE_BYTES = 200_000
-_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # Outer RPC payload shape per method; verified against the installed service.
 _RPC_ARG_KEYS: dict[str, str | None] = {
@@ -57,14 +52,11 @@ _RPC_ARG_KEYS: dict[str, str | None] = {
     "session/prompt": "request",
     "session/modelCatalog": None,
 }
+ALLOWED_METHODS: tuple[str, ...] = tuple(_RPC_ARG_KEYS)
 
 _TOKEN_USAGE_FIELDS = (
-    "uncachedInputTokens",
-    "cacheReadTokens",
-    "cacheWriteTokens",
-    "outputTokens",
-    "inputTokens",
-    "totalTokens",
+    "uncachedInputTokens", "cacheReadTokens", "cacheWriteTokens",
+    "outputTokens", "inputTokens", "totalTokens",
 )
 
 
@@ -73,7 +65,7 @@ class DshClientError(ValueError):
 
 
 def _safe_type(exc: BaseException) -> str:
-    return f"{type(exc).__name__}"
+    return type(exc).__name__
 
 
 # --------------------------------------------------------------------------- #
@@ -139,15 +131,31 @@ def _is_same_origin_root(location: str, base_url: str) -> bool:
     try:
         target = urllib.parse.urlsplit(urllib.parse.urljoin(base_url + "/", location))
         origin = urllib.parse.urlsplit(base_url)
+        if (target.scheme, target.hostname, target.port) != (origin.scheme, origin.hostname, origin.port):
+            return False
     except ValueError:
         return False
-    if (target.scheme, target.hostname, target.port) != (origin.scheme, origin.hostname, origin.port):
-        return False
-    if target.username is not None or target.password is not None:
-        return False
-    if target.query or target.fragment:
-        return False
-    return target.path in {"", "/"}
+    return (
+        target.username is None and target.password is None
+        and not target.query and not target.fragment and target.path in {"", "/"}
+    )
+
+
+@contextlib.contextmanager
+def _request(transport, url, **kwargs):
+    """HTTPError also owns a response stream, including on a refused redirect."""
+    response = None
+    try:
+        try:
+            response = transport.request(url, **kwargs)
+        except urllib.error.HTTPError as exc:
+            response = exc
+            raise
+        yield response
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
 
 
 class DshSession:
@@ -175,28 +183,22 @@ class DshSession:
         query = urllib.parse.urlencode({"token": token})
         url = f"{self.base_url}/?{query}"
         try:
-            response = self.transport.request(url)
+            with _request(self.transport, url):
+                pass
         except urllib.error.HTTPError as exc:
             if exc.code != 303:
                 raise DshClientError(f"authentication failed: {_safe_type(exc)}") from exc
             location = exc.headers.get("Location", "") if exc.headers else ""
             if not _is_same_origin_root(location, self.base_url):
                 raise DshClientError("token exchange redirect was not same-origin root") from exc
-            self.authenticated = True
-            return True
         except Exception as exc:  # noqa: BLE001 - category only
             raise DshClientError(f"authentication failed: {_safe_type(exc)}") from exc
         finally:
             token = ""
             query = ""
             url = ""
-        try:
-            self.authenticated = True
-            return True
-        finally:
-            close = getattr(response, "close", None)
-            if callable(close):
-                close()
+        self.authenticated = True
+        return True
 
     # -- rpc --------------------------------------------------------------- #
     def rpc(
@@ -218,32 +220,26 @@ class DshSession:
             "payload": payload,
         }
         encoded = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+
+        def failure(code):
+            return {"ok": False, "error": {"code": code}, "rpc_id": rpc_id}
+
         try:
-            response = self.transport.request(
-                f"{self.base_url}/api/{method}", data=encoded, method="POST"
-            )
-            try:
+            url = f"{self.base_url}/api/{method}"
+            with _request(self.transport, url, data=encoded, method="POST") as response:
                 raw = response.read()
-            finally:
-                close = getattr(response, "close", None)
-                if callable(close):
-                    close()
             body = json.loads(raw.decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
-            return {"ok": False, "error": {"code": f"http/{exc.code}"}, "rpc_id": rpc_id}
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "ok": False,
-                "error": {"code": f"transport/{_safe_type(exc)}"},
-                "rpc_id": rpc_id,
-            }
+            return failure(f"http/{exc.code}")
+        except Exception as exc:  # category only
+            return failure(f"transport/{_safe_type(exc)}")
         result = body.get("result") if isinstance(body, Mapping) else None
         if not isinstance(result, Mapping):
-            return {"ok": False, "error": {"code": "invalid-response"}, "rpc_id": rpc_id}
+            return failure("invalid-response")
         if result.get("ok"):
             return {"ok": True, "value": result.get("value"), "rpc_id": rpc_id}
         error = result.get("error") if isinstance(result.get("error"), Mapping) else {}
-        return {"ok": False, "error": {"code": _error_category(error)}, "rpc_id": rpc_id}
+        return failure(_error_category(error))
 
 
 def _error_category(error: Mapping[str, Any]) -> str:
@@ -267,19 +263,10 @@ def _error_category(error: Mapping[str, Any]) -> str:
 # session selection and status
 # --------------------------------------------------------------------------- #
 def _canonical(path: Any) -> str | None:
-    if path is None:
-        return None
     try:
         raw = os.fspath(path)
-    except TypeError:
-        return None
-    if not isinstance(raw, (str, bytes)):
-        return None
-    if not raw:
-        return None
-    try:
-        return os.path.normcase(str(Path(raw).resolve()))
-    except (OSError, ValueError):
+        return os.path.normcase(str(Path(raw).resolve())) if raw else None
+    except (OSError, TypeError, ValueError):
         return None
 
 
@@ -300,11 +287,7 @@ def find_session(
     *,
     project_root: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Return a matching session summary, or None when the id is not present.
-
-    Raises when an explicit id exists but belongs to another workspace, so the
-    refusal is never silent.
-    """
+    """Return a matching workspace session, or None if no such session exists."""
 
     root = _canonical(project_root if project_root is not None else PROJECT_ROOT)
     for item in list_sessions(session):
@@ -328,16 +311,16 @@ def select_project_session(
         if session_id is not None:
             raise DshClientError("requested session is not an existing session of this project")
         raise DshClientError("no existing session matches this project workspace")
-    cwd = found.get("sessionId") or found.get("session_id")
+    projections = found.get("projections")
+    kind = projections.get("kind") if isinstance(projections, Mapping) else None
+    return {**_session_summary(found), "projections_kind": kind}
+
+
+def _session_summary(found):
     return {
-        "session_id": str(cwd),
+        "session_id": str(found.get("sessionId") or found.get("session_id")),
         "running": bool(found.get("running")),
         "updated_at": found.get("updatedAt") or found.get("updated_at"),
-        "projections_kind": (
-            found.get("projections", {}).get("kind")
-            if isinstance(found.get("projections"), Mapping)
-            else None
-        ),
         "cwd_matches": True,
     }
 
@@ -345,17 +328,11 @@ def select_project_session(
 def summarize_projections(value: Any) -> dict[str, Any]:
     """Curated projection facts; inbox bodies and turn outlines are dropped."""
 
-    summary: dict[str, Any] = {
-        "model": None,
-        "token_usage": None,
-        "permissions": None,
-        "session_stats": None,
-        "queue_count": None,
-        "queue_known": False,
-    }
-    if not isinstance(value, Mapping):
-        return summary
-    values = value.get("values")
+    summary = dict(
+        model=None, token_usage=None, permissions=None, session_stats=None,
+        queue_count=None, queue_known=False,
+    )
+    values = value.get("values") if isinstance(value, Mapping) else None
     if not isinstance(values, Mapping):
         return summary
 
@@ -414,24 +391,11 @@ def session_status(
         found = None
     if found is None:
         raise DshClientError("requested session is not an existing session of this project")
-    bound_id = str(found.get("sessionId") or found.get("session_id"))
-    status: dict[str, Any] = {
-        "session_id": bound_id,
-        "running": bool(found.get("running")),
-        "updated_at": found.get("updatedAt") or found.get("updated_at"),
-        "cwd_matches": True,
-        "projection_available": False,
-        "model": None,
-        "token_usage": None,
-        "permissions": None,
-        "session_stats": None,
-        "queue_count": None,
-        "queue_known": False,
-    }
-    projections = session.rpc("session/projections", {"sessionId": bound_id})
-    if projections.get("ok"):
-        status.update(summarize_projections(projections.get("value")))
-        status["projection_available"] = True
+    status = _session_summary(found)
+    projections = session.rpc("session/projections", {"sessionId": status["session_id"]})
+    available = bool(projections.get("ok"))
+    status["projection_available"] = available
+    status.update(summarize_projections(projections.get("value") if available else None))
     return status
 
 
@@ -446,11 +410,7 @@ def ledger_path(dispatch_id: str, *, root: Path | None = None) -> Path:
     base = (Path(root) if root is not None else PROJECT_ROOT).resolve()
     if not safe_id(dispatch_id):
         raise DshClientError("dispatch id must be a plain safe basename")
-    ledger_root = base / LEDGER_RELATIVE
-    resolved_root = ledger_root.resolve()
-    if resolved_root != base and base not in resolved_root.parents:
-        raise DshClientError("ledger root escapes the project")
-    resolved_root.mkdir(parents=True, exist_ok=True)
+    resolved_root = _ledger_root(base)
     candidate = resolved_root / f"{dispatch_id}.json"
     if candidate.parent != resolved_root:
         raise DshClientError("ledger path escapes the ledger root")
@@ -464,16 +424,6 @@ def _write_exclusive(path: Path, payload: Mapping[str, Any]) -> None:
             json.dump(dict(payload), handle, ensure_ascii=False, indent=2, sort_keys=True)
     except FileExistsError as exc:
         raise DshClientError("dispatch ledger already exists for this id") from exc
-
-
-def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + f".tmp-{os.getpid()}")
-    temporary.write_text(
-        json.dumps(dict(payload), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
 
 
 def validate_task_file(relative: Any, *, root: Path | None = None) -> tuple[Path, str, str]:
@@ -512,7 +462,7 @@ def _load_ledger(path: Path) -> dict[str, Any] | None:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise DshClientError("dispatch ledger is unreadable") from exc
     if not isinstance(payload, dict):
         raise DshClientError("dispatch ledger has an unexpected shape")
@@ -589,11 +539,10 @@ def session_dispatch_lock(session_id: str, *, root: Path | None = None):
 
 
 def _ledger_root(base: Path) -> Path:
-    ledger_root = base / LEDGER_RELATIVE
-    ledger_root.mkdir(parents=True, exist_ok=True)
-    resolved_root = ledger_root.resolve()
+    resolved_root = (base / LEDGER_RELATIVE).resolve()
     if resolved_root != base and base not in resolved_root.parents:
         raise DshClientError("ledger root escapes the project")
+    resolved_root.mkdir(parents=True, exist_ok=True)
     return resolved_root
 
 
@@ -613,19 +562,11 @@ def dispatch_task(
     task_path, digest, text = validate_task_file(task_file, root=root)
     # Fixed lock order: per-dispatch ledger first, then the shared session lock,
     # which covers the queue verification, ledger writes and prompt submission.
-    with _dispatch_lock(ledger):
-        with session_dispatch_lock(session_id, root=root):
-            return _dispatch_locked(
-                session,
-                dispatch_id,
-                task_path,
-                digest,
-                text,
-                session_id=session_id,
-                root=root,
-                ledger=ledger,
-                retry=retry,
-            )
+    with _dispatch_lock(ledger), session_dispatch_lock(session_id, root=root):
+        return _dispatch_locked(
+            session, dispatch_id, task_path, digest, text,
+            session_id=session_id, root=root, ledger=ledger, retry=retry,
+        )
 
 
 def _dispatch_locked(session, dispatch_id, task_path, digest, text, *, session_id, root, ledger, retry):
@@ -646,19 +587,14 @@ def _dispatch_locked(session, dispatch_id, task_path, digest, text, *, session_i
                      else _process_alive(existing.get("pid")))
             if alive != "dead":
                 raise DshClientError("dispatch liveness is not confirmed dead; refusing to retry")
-            request_id = existing.get("request_id")
-            if not isinstance(request_id, str) or not request_id:
-                raise DshClientError("recorded request id is unusable")
-            created_at = existing.get("created_at") or created_at
         elif state == "rejected":
             if not retry:
                 raise DshClientError("rejected dispatch requires an explicit retry")
-            request_id = existing.get("request_id")
-            if not isinstance(request_id, str) or not request_id:
-                raise DshClientError("recorded request id is unusable")
-            created_at = existing.get("created_at") or created_at
         else:
             raise DshClientError("dispatch ledger state is not resumable")
+        request_id = existing.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            raise DshClientError("recorded request id is unusable")
 
     status = session_status(session, session_id, project_root=root)
     bound_id = str(status.get("session_id"))
@@ -671,31 +607,20 @@ def _dispatch_locked(session, dispatch_id, task_path, digest, text, *, session_i
     if status.get("queue_count"):
         raise DshClientError("the target session has queued work; refusing to dispatch")
 
-    if request_id is None:
+    if existing is None:
         request_id = uuid.uuid4().hex
         record = {
-            "dispatch_id": dispatch_id,
-            "session_id": bound_id,
-            "task_file": task_path.relative_to(root).as_posix(),
-            "task_sha256": digest,
-            "request_id": request_id,
-            "state": "pending",
-            "created_at": created_at,
-            "updated_at": time.time(),
-            "pid": os.getpid(),
-            "attempts": 0,
-            "last_result": None,
+            "dispatch_id": dispatch_id, "task_file": task_path.relative_to(root).as_posix(),
+            "created_at": created_at, "attempts": 0, "last_result": None,
         }
-        _write_exclusive(ledger, record)
     else:
-        record = dict(existing or {})
-        record["request_id"] = request_id
-        record["session_id"] = bound_id
-        record["task_sha256"] = digest
-        record["state"] = "pending"
-        record["updated_at"] = time.time()
-        record["pid"] = os.getpid()
-        _write_json_atomic(ledger, record)
+        record = dict(existing)
+    record.update(
+        request_id=request_id, session_id=bound_id, task_sha256=digest,
+        state="pending", updated_at=time.time(), pid=os.getpid(),
+    )
+    write = _write_exclusive if existing is None else _write_json_atomic
+    write(ledger, record)
 
     result = session.rpc(
         "session/prompt",
@@ -777,10 +702,7 @@ def run_console(session: DshSession, stream: Any, *, emit: Callable[[str], None]
                 payload = session_status(session, parts[1])
             elif command == "dispatch" and len(parts) in {4, 5}:
                 payload = dispatch_task(
-                    session,
-                    parts[1],
-                    parts[2],
-                    session_id=parts[3],
+                    session, parts[1], parts[2], session_id=parts[3],
                     retry=len(parts) == 5 and parts[4] == "retry",
                 )
             else:

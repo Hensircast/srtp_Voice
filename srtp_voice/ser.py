@@ -97,11 +97,7 @@ def _extract_sensevoice_label(result: object) -> str:
                     label = find(value[key], allow_plain_string=True)
                     if label is not None:
                         return label
-            for nested in value.values():
-                label = find(nested)
-                if label is not None:
-                    return label
-            return None
+            value = tuple(value.values())
 
         if isinstance(value, (list, tuple)):
             for nested in value:
@@ -310,15 +306,7 @@ class SpeechEmotionRecognizer:
         )
 
         if isinstance(self.backend, HeuristicSERBackend):
-            prosody = self._extract_optional_prosody(path)
-            source = "fallback" if is_active_fallback else "heuristic"
-            self.last_fused_result = fuse_emotion(
-                EmotionResult("unknown", 0.0, 0.0, {}),
-                prosody,
-                source=source,
-                is_fallback=is_active_fallback,
-            )
-            return self.last_fused_result.emotion
+            return self._heuristic_result(path, is_fallback=is_active_fallback)
 
         try:
             result = self.backend.predict(path)
@@ -338,14 +326,7 @@ class SpeechEmotionRecognizer:
                 RuntimeWarning,
                 stacklevel=2,
             )
-            prosody = self._extract_optional_prosody(path)
-            self.last_fused_result = fuse_emotion(
-                EmotionResult("unknown", 0.0, 0.0, {}),
-                prosody,
-                source="fallback",
-                is_fallback=True,
-            )
-            return self.last_fused_result.emotion
+            return self._heuristic_result(path, is_fallback=True)
 
         normalized = EmotionResult(
             label=normalize_emotion_label(result.label),
@@ -359,5 +340,14 @@ class SpeechEmotionRecognizer:
             prosody,
             source=self.backend_name,
             is_fallback=False,
+        )
+        return self.last_fused_result.emotion
+
+    def _heuristic_result(self, path: Path, *, is_fallback: bool) -> EmotionResult:
+        self.last_fused_result = fuse_emotion(
+            EmotionResult("unknown", 0.0, 0.0, {}),
+            self._extract_optional_prosody(path),
+            source="fallback" if is_fallback else "heuristic",
+            is_fallback=is_fallback,
         )
         return self.last_fused_result.emotion

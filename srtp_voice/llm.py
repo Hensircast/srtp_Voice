@@ -3,6 +3,7 @@ from __future__ import annotations
 import codecs
 import json
 import threading
+from contextlib import contextmanager
 from time import monotonic
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping
 
@@ -11,11 +12,15 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - exercised by monkeypatch tests
     requests = None
 
-from .config import AppConfig
+from .config import AppConfig, is_windows_platform
 from .streaming import TextChunk
 from .types import EmotionResult, StrategyResult
+from .utils import close_quietly as _close_quietly
 
-
+_GREETING_RULE = "除非当前用户明确问候、询问身份或要求自我介绍，否则不要寒暄或自我介绍。"
+_SPOKEN_STYLE = "像与人面对面交谈：第一句先给核心回答，通常 2-4 个短句；"
+_NO_FILLER = "不要套固定开场或结束语，不要过度使用口头禅。"
+_PRESERVE_FACTS = "准确保留数字、型号、姓名、日期和历史代号。"
 DEFAULT_ACTION: Dict[str, Any] = {
     "expression": "neutral_smile",
     "gaze": "look_at_user",
@@ -160,25 +165,6 @@ def _extract_ollama_server_timings(body: Any) -> Dict[str, Any]:
     return extracted
 
 
-def _close_quietly(target: Any) -> None:
-    """Release an optional resource without masking the primary failure.
-
-    GeneratorExit, cancellation and the original read/submit error must keep
-    propagating, so only ordinary cleanup exceptions are swallowed here;
-    KeyboardInterrupt and SystemExit are never suppressed.
-    """
-
-    if target is None:
-        return
-    close = getattr(target, "close", None)
-    if not callable(close):
-        return
-    try:
-        close()
-    except Exception:
-        pass
-
-
 def _require_requests():
     if requests is None:
         raise RuntimeError(
@@ -186,6 +172,58 @@ def _require_requests():
             "Install it with: python -m pip install requests"
         )
     return requests
+
+
+def _content_reader(response, size):
+    """Accommodate positional-only and argument-free transport adapters."""
+    try:
+        return response.iter_content(chunk_size=size)
+    except TypeError:
+        try:
+            return response.iter_content(size)
+        except TypeError:
+            return response.iter_content()
+
+
+def _response_bytes(response: Any) -> Iterator[bytes]:
+    """Read complete HTTP chunks, never wait for a fixed buffer or an entire body."""
+    raw = getattr(response, "raw", None)
+    chunked = getattr(raw, "chunked", False) or "chunked" in (
+        getattr(response, "headers", {}).get("Transfer-Encoding", "").lower()
+    )
+    if not chunked and callable(getattr(raw, "read1", None)):
+        # iter_content(None) waits for EOF on a non-chunked body.
+        from urllib3.exceptions import HTTPError
+
+        try:
+            while data := raw.read1(65536, decode_content=True):
+                yield data
+        except (HTTPError, OSError) as exc:
+            raise LLMResponseError("Ollama text stream was interrupted.") from exc
+        return
+
+    # Unknown framing (including legacy adapters) needs a one-byte read.
+    # A generator may reject its argument only on next(). Never retry after
+    # consuming any bytes, and always close the selected iterator.
+    sizes = (None, 1) if chunked else (1, None)
+    for size in sizes:
+        reader = None
+        try:
+            try:
+                reader = iter(_content_reader(response, size))
+                first = next(reader)
+            except StopIteration:
+                return
+            except (AssertionError, TypeError, ValueError):
+                if size == sizes[-1]:
+                    raise
+                continue
+            yield first
+            for block in reader:
+                yield block
+            return
+        finally:
+            _close_quietly(reader)
 
 
 def _iter_ndjson_objects(chunks: Iterable[bytes]) -> Iterator[Dict[str, Any]]:
@@ -292,6 +330,8 @@ class StrategyGenerator:
         self._http_client: _PooledHTTPClient | None = None
         self._http_busy = False
         self._http_closed = False
+        self._catalogue_ok: tuple[tuple[str, str], float] | None = None
+        self._catalogue_revision = 0
 
     def enable_http_reuse(self) -> bool:
         """Allow one lazily created pooled session for streaming requests."""
@@ -355,6 +395,43 @@ class StrategyGenerator:
         if resource is not None:
             _close_quietly(resource._session)
 
+    def warmup(self) -> bool:
+        """An empty Ollama chat loads the model without sending conversation text."""
+        if self.cfg.llm_backend.lower() != "ollama":
+            return False
+        req, leased = self._acquire_http_client()
+        try:
+            payload = self._ollama_payload([], stream=False)
+            with self._post_chat(
+                req, self.cfg.llm_ollama_chat_url, payload, "Ollama", native=True,
+                timeout=max(0.1, min(5.0, self.cfg.llm_timeout_seconds)),
+            ) as response:
+                body = response.json()
+                if not isinstance(body, dict) or body.get("error") or body.get("done") is not True:
+                    raise LLMResponseError("Ollama did not confirm model warmup.")
+            return True
+        finally:
+            self._release_http_client(leased)
+
+    def _stream_precheck(self, req, leased):
+        ttl = self.cfg.stream_llm_precheck_ttl_seconds
+        key = (self.cfg.llm_ollama_base_url.rstrip("/"), self.cfg.llm_model)
+        with self._http_lock:
+            cached = self._catalogue_ok
+            if ttl > 0 and cached and cached[0] == key and monotonic() - cached[1] < ttl:
+                return
+            self._catalogue_ok = None
+            revision = self._catalogue_revision
+        if leased:
+            self._check_ollama(req)
+        else:
+            self._check_ollama()  # legacy no-argument hook
+        if ttl > 0:
+            with self._http_lock:
+                # A concurrent chat failure invalidates in-flight checks too.
+                if revision == self._catalogue_revision:
+                    self._catalogue_ok = key, monotonic()
+
     def generate(self, user_text: str, emotion: EmotionResult, history: List[Dict[str, Any]]) -> StrategyResult:
         backend = self.cfg.llm_backend.lower()
         if backend == "mock":
@@ -362,11 +439,7 @@ class StrategyGenerator:
 
         try:
             if backend == "ollama":
-                return self._call_ollama(
-                    user_text=user_text,
-                    emotion=emotion,
-                    history=history,
-                )
+                return self._call_ollama(user_text=user_text, emotion=emotion, history=history)
             if backend == "lmstudio":
                 return self._call_local_openai_compatible(
                     user_text=user_text,
@@ -451,35 +524,18 @@ class StrategyGenerator:
             req, leased = self._acquire_http_client()
             try:
                 if self._uses_standard_ollama_chat_url():
-                    # The catalogue precheck runs while this stream owns the
-                    # lease, so it uses this request client as well.
-                    if leased:
-                        self._check_ollama(req)
-                    else:
-                        # Preserve the legacy no-argument precheck hook for
-                        # direct callers and their existing test adapters.
-                        self._check_ollama()
+                    self._stream_precheck(req, leased)
+
+                def validated(prompt):
+                    tokens = self._request_ollama_text_stream(req, prompt, server_requests)
+                    return self._validated_stream_reply(user_text, tokens)
+
                 try:
-                    parts = self._validated_stream_reply(
-                        user_text,
-                        self._request_ollama_text_stream(req, messages, server_requests),
-                    )
-                    yield from emit(parts)
+                    yield from emit(validated(messages))
                 except _EchoOnlyStreamError:
-                    # The possible echo prefix is held back, so a repair cannot
-                    # duplicate already emitted text. Repair is collected because
-                    # correctness matters more than latency on this exceptional path.
+                    # Buffer the retry so a failed repair cannot leak a partial answer.
                     try:
-                        repair_parts = list(
-                            self._validated_stream_reply(
-                                user_text,
-                                self._request_ollama_text_stream(
-                                    req,
-                                    self._build_echo_repair_messages(user_text, history),
-                                    server_requests,
-                                ),
-                            )
-                        )
+                        repair_parts = list(validated(self._build_echo_repair_messages(user_text, history)))
                     except Exception:
                         repair_parts = [STREAMING_FALLBACK_REPLY]
                     yield from emit(repair_parts)
@@ -543,28 +599,81 @@ class StrategyGenerator:
         emotion: EmotionResult,
         history: List[Dict[str, Any]],
     ) -> StrategyResult:
-        req = _require_requests()
-        if self._uses_standard_ollama_chat_url():
-            self._check_ollama()
+        return self._chat_strategy(user_text, emotion, history, "Ollama")
 
-        messages = self._build_messages(user_text, emotion, history)
-        content = self._request_ollama_content(
-            req,
-            messages,
-            structured_output=True,
-        )
-        first_strategy = self.parse_strategy_content(content)
+    def _chat_strategy(self, user_text, emotion, history, runtime_name, chat_url=None):
+        req = _require_requests()
+        if runtime_name == "Ollama" and self._uses_standard_ollama_chat_url():
+            self._check_ollama()
+        elif runtime_name == "LM Studio" and self._uses_standard_lmstudio_chat_url():
+            self._check_lmstudio()
+
+        def request(messages, structured_output=False):
+            if chat_url is None:
+                return self._request_ollama_content(req, messages, structured_output=structured_output)
+            return self._request_local_openai_compatible_content(
+                req, messages, chat_url, runtime_name, structured_output=structured_output
+            )
+
+        content = request(self._build_messages(user_text, emotion, history), structured_output=True)
         return self._repair_echo_only_strategy(
-            user_text=user_text,
-            history=history,
-            first_strategy=first_strategy,
-            runtime_name="Ollama",
-            request_repair=lambda repair_messages: self._request_ollama_content(
-                req,
-                repair_messages,
-                structured_output=False,
-            ),
+            user_text, history, self.parse_strategy_content(content), runtime_name, request
         )
+
+    @contextmanager
+    def _post_chat(self, req, url, payload, runtime, *, native=False, stream=False, timeout=None):
+        """Own the response through parsing/iteration, including failed status checks."""
+        response = None
+        label = f"{runtime} streaming" if stream else runtime
+        try:
+            try:
+                options = {"stream": True} if stream else {}
+                response = req.post(url, json=payload, timeout=timeout or self.cfg.llm_timeout_seconds, **options)
+                response.raise_for_status()
+            except req.Timeout as exc:
+                hint = "" if stream else " Check the local model runtime."
+                raise RuntimeError(f"{label} request timed out.{hint}") from exc
+            except req.HTTPError as exc:
+                if response is None:
+                    response = exc.response
+                status = getattr(response, "status_code", "unknown")
+                hint = "" if stream else " Check the loaded model and local server."
+                # OpenAI-compatible endpoints must never expose response text.
+                if native and exc.response is not None:
+                    text = exc.response.text[:500]
+                    if not stream:
+                        hint += self._context_error_hint(text)
+                    if text:
+                        hint += f" Response body: {text}"
+                raise RuntimeError(f"{label} returned HTTP {status}.{hint}") from exc
+            except req.RequestException as exc:
+                raise RuntimeError(f"Cannot connect to {runtime} at {url}.") from exc
+            yield response
+        except Exception:
+            if native:
+                with self._http_lock:
+                    self._catalogue_ok = None
+                    self._catalogue_revision += 1
+            raise
+        finally:
+            _close_quietly(response)
+
+    def _ollama_payload(self, messages, *, stream):
+        payload = {
+            "model": self.cfg.llm_model,
+            "messages": messages,
+            "stream": stream,
+            "options": {
+                "temperature": self.cfg.llm_temperature,
+                "num_predict": self.cfg.llm_max_tokens,
+                "num_ctx": self.cfg.llm_context_tokens,
+            },
+        }
+        if self.cfg.llm_ollama_keep_alive is not None:
+            payload["keep_alive"] = self.cfg.llm_ollama_keep_alive
+        if self.cfg.llm_ollama_think is not None:
+            payload["think"] = self.cfg.llm_ollama_think
+        return payload
 
     def _request_ollama_content(
         self,
@@ -573,51 +682,18 @@ class StrategyGenerator:
         *,
         structured_output: bool,
     ) -> str:
-        payload = {
-            "model": self.cfg.llm_model,
-            "messages": messages,
-            "stream": False,
-            "options": {
-                "temperature": self.cfg.llm_temperature,
-                "num_predict": self.cfg.llm_max_tokens,
-                "num_ctx": self.cfg.llm_context_tokens,
-            },
-        }
+        payload = self._ollama_payload(messages, stream=False)
         if structured_output:
             payload["format"] = OLLAMA_STRATEGY_SCHEMA
-
-        try:
-            resp = req.post(self.cfg.llm_ollama_chat_url, json=payload, timeout=self.cfg.llm_timeout_seconds)
-            resp.raise_for_status()
-        except req.Timeout as exc:
-            raise RuntimeError("Ollama request timed out. Check the local model runtime.") from exc
-        except req.HTTPError as exc:
-            status = exc.response.status_code if exc.response is not None else "unknown"
-            response_text = exc.response.text[:500] if exc.response is not None else ""
-            detail = f" Response body: {response_text}" if response_text else ""
-            context_hint = self._context_error_hint(response_text)
-            raise RuntimeError(
-                f"Ollama returned HTTP {status}. Check the loaded model and local server."
-                f"{context_hint}{detail}"
-            ) from exc
-        except req.RequestException as exc:
-            raise RuntimeError(f"Cannot connect to Ollama at {self.cfg.llm_ollama_chat_url}.") from exc
-
-        try:
-            body = resp.json()
-        except ValueError as exc:
-            if structured_output:
-                message = "Ollama returned an invalid /api/chat JSON response."
-            else:
-                message = "Ollama echo repair returned an invalid /api/chat JSON response."
-            raise LLMResponseError(message) from exc
-
+        label = "Ollama" if structured_output else "Ollama echo repair"
+        invalid = f"{label} returned an invalid /api/chat response."
+        with self._post_chat(req, self.cfg.llm_ollama_chat_url, payload, "Ollama", native=True) as resp:
+            try:
+                body = resp.json()
+            except ValueError as exc:
+                raise LLMResponseError(f"{label} returned an invalid /api/chat JSON response.") from exc
         if not isinstance(body, dict):
-            if structured_output:
-                message = "Ollama returned an invalid /api/chat response."
-            else:
-                message = "Ollama echo repair returned an invalid /api/chat response."
-            raise LLMResponseError(message)
+            raise LLMResponseError(invalid)
 
         done_reason = body.get("done_reason")
         eval_count = body.get("eval_count")
@@ -633,11 +709,7 @@ class StrategyGenerator:
                 f"content_length={content_length}, thinking_length={thinking_length}"
             )
         if not isinstance(message, dict) or not isinstance(content, str):
-            if structured_output:
-                error = "Ollama returned an invalid /api/chat response."
-            else:
-                error = "Ollama echo repair returned an invalid /api/chat response."
-            raise LLMResponseError(error)
+            raise LLMResponseError(invalid)
 
         return content
 
@@ -647,46 +719,16 @@ class StrategyGenerator:
         messages: List[Dict[str, str]],
         diagnostics: List[Dict[str, Any]] | None = None,
     ) -> Iterator[str]:
-        payload = {
-            "model": self.cfg.llm_model,
-            "messages": messages,
-            "stream": True,
-            "options": {
-                "temperature": self.cfg.llm_temperature,
-                "num_predict": self.cfg.llm_max_tokens,
-                "num_ctx": self.cfg.llm_context_tokens,
-            },
-        }
-        response: Any = None
+        payload = self._ollama_payload(messages, stream=True)
         bodies: Any = None
         saw_done = False
         saw_content = False
         completed_stats: Dict[str, Any] = {}
-        try:
+        with self._post_chat(
+            req, self.cfg.llm_ollama_chat_url, payload, "Ollama", native=True, stream=True
+        ) as response:
             try:
-                response = req.post(
-                    self.cfg.llm_ollama_chat_url,
-                    json=payload,
-                    timeout=self.cfg.llm_timeout_seconds,
-                    stream=True,
-                )
-                response.raise_for_status()
-            except req.Timeout as exc:
-                raise RuntimeError("Ollama streaming request timed out.") from exc
-            except req.HTTPError as exc:
-                status = exc.response.status_code if exc.response is not None else "unknown"
-                response_text = exc.response.text[:500] if exc.response is not None else ""
-                detail = f" Response body: {response_text}" if response_text else ""
-                raise RuntimeError(
-                    f"Ollama streaming returned HTTP {status}.{detail}"
-                ) from exc
-            except req.RequestException as exc:
-                raise RuntimeError(
-                    f"Cannot connect to Ollama at {self.cfg.llm_ollama_chat_url}."
-                ) from exc
-
-            try:
-                bodies = response.iter_content(chunk_size=1)
+                bodies = _response_bytes(response)
                 for body in _iter_ndjson_objects(bodies):
                     error = body.get("error")
                     if error:
@@ -715,8 +757,7 @@ class StrategyGenerator:
             except req.RequestException as exc:
                 raise RuntimeError("Ollama text stream was interrupted.") from exc
             finally:
-                # Only the reader is closed here; the response is closed by the
-                # outermost finally, and a read failure must not stop that.
+                # The reader closes before _post_chat releases its response.
                 _close_quietly(bodies)
 
             if not saw_done:
@@ -725,10 +766,6 @@ class StrategyGenerator:
                 raise LLMResponseError("Ollama returned an empty text stream.")
             if diagnostics is not None and completed_stats:
                 diagnostics.append(dict(completed_stats))
-        finally:
-            # Covers the status error too: the response exists by then, so it is
-            # always released; post failures leave it None and nothing closes.
-            _close_quietly(response)
 
     @staticmethod
     def _validated_stream_reply(
@@ -740,19 +777,25 @@ class StrategyGenerator:
         buffered: List[str] = []
         safe_to_emit = _is_explicit_repeat_request(user_text)
         normalized_user = _normalize_echo_text(user_text)
+        position = 0
+        prefix_matches = True
         token_iterator = iter(tokens)
         try:
             for token in token_iterator:
+                if safe_to_emit:
+                    yield token
+                    continue
                 buffered.append(token)
-                if not safe_to_emit:
-                    candidate = "".join(buffered)
-                    normalized_candidate = "".join(candidate.strip().casefold().split())
-                    without_trailing = normalized_candidate.rstrip(_ECHO_TRAILING_PUNCTUATION)
-                    safe_to_emit = not (
-                        not without_trailing
-                        or normalized_user.startswith(without_trailing)
-                        or without_trailing == normalized_user
-                    )
+                # Trailing punctuation is ignored until a non-punctuation
+                # character makes it internal. Remember a mismatch meanwhile.
+                for char in token.casefold():
+                    if char.isspace():
+                        continue
+                    prefix_matches = prefix_matches and normalized_user.startswith(char, position)
+                    position += 1
+                    if not prefix_matches and char not in _ECHO_TRAILING_PUNCTUATION:
+                        safe_to_emit = True
+                        break
                 if safe_to_emit:
                     yield "".join(buffered)
                     buffered.clear()
@@ -769,8 +812,11 @@ class StrategyGenerator:
             yield reply
 
     def _uses_standard_ollama_chat_url(self) -> bool:
-        derived_chat_url = self.cfg.llm_ollama_base_url.rstrip("/") + "/api/chat"
-        return self.cfg.llm_ollama_chat_url.rstrip("/") == derived_chat_url.rstrip("/")
+        return self._standard_url(self.cfg.llm_ollama_chat_url, self.cfg.llm_ollama_base_url, "/api/chat")
+
+    @staticmethod
+    def _standard_url(url, base, suffix):
+        return url.rstrip("/") == base.rstrip("/") + suffix
 
     def _call_local_openai_compatible(
         self,
@@ -780,36 +826,7 @@ class StrategyGenerator:
         chat_url: str,
         runtime_name: str,
     ) -> StrategyResult:
-        req = _require_requests()
-        if runtime_name == "Ollama":
-            if self._uses_standard_ollama_chat_url():
-                self._check_ollama()
-        elif runtime_name == "LM Studio":
-            if self._uses_standard_lmstudio_chat_url():
-                self._check_lmstudio()
-
-        messages = self._build_messages(user_text, emotion, history)
-        content = self._request_local_openai_compatible_content(
-            req,
-            messages,
-            chat_url,
-            runtime_name,
-            structured_output=True,
-        )
-        first_strategy = self.parse_strategy_content(content)
-        return self._repair_echo_only_strategy(
-            user_text=user_text,
-            history=history,
-            first_strategy=first_strategy,
-            runtime_name=runtime_name,
-            request_repair=lambda repair_messages: self._request_local_openai_compatible_content(
-                req,
-                repair_messages,
-                chat_url,
-                runtime_name,
-                structured_output=False,
-            ),
-        )
+        return self._chat_strategy(user_text, emotion, history, runtime_name, chat_url)
 
     def _request_local_openai_compatible_content(
         self,
@@ -836,33 +853,14 @@ class StrategyGenerator:
                 },
             }
 
-        try:
-            resp = req.post(chat_url, json=payload, timeout=self.cfg.llm_timeout_seconds)
-            resp.raise_for_status()
-        except req.Timeout as exc:
-            raise RuntimeError(f"{runtime_name} request timed out. Check the local model runtime.") from exc
-        except req.HTTPError as exc:
-            status = exc.response.status_code if exc.response is not None else "unknown"
-            raise RuntimeError(f"{runtime_name} returned HTTP {status}. Check the loaded model and local server.") from exc
-        except req.RequestException as exc:
-            raise RuntimeError(f"Cannot connect to {runtime_name} at {chat_url}.") from exc
-
-        try:
-            body = resp.json()
-            content = body["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            if structured_output:
-                message = f"{runtime_name} returned an invalid chat-completions response."
-            else:
-                message = f"{runtime_name} echo repair returned an invalid chat-completions response."
-            raise LLMResponseError(message) from exc
-
+        label = runtime_name if structured_output else f"{runtime_name} echo repair"
+        with self._post_chat(req, chat_url, payload, runtime_name) as resp:
+            try:
+                content = resp.json()["choices"][0]["message"]["content"]
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise LLMResponseError(f"{label} returned an invalid chat-completions response.") from exc
         if not isinstance(content, str):
-            if structured_output:
-                message = f"{runtime_name} returned non-string chat content."
-            else:
-                message = f"{runtime_name} echo repair returned non-string chat content."
-            raise LLMResponseError(message)
+            raise LLMResponseError(f"{label} returned non-string chat content.")
         return content
 
     def _repair_echo_only_strategy(
@@ -877,67 +875,54 @@ class StrategyGenerator:
             return first_strategy
 
         print("[LLM] reply_text only repeated the user request; retrying once.")
-        repair_content = request_repair(
-            self._build_echo_repair_messages(user_text, history)
-        )
-        repaired_reply = self._parse_echo_repair_content(
-            repair_content,
-            runtime_name,
-        )
+        repair_content = request_repair(self._build_echo_repair_messages(user_text, history))
+        repaired_reply = self._parse_echo_repair_content(repair_content, runtime_name)
         if _is_echo_only_reply(user_text, repaired_reply):
             raise LLMResponseError(
                 "LLM returned an echo-only reply after one retry."
             )
-        return StrategyResult(
-            reply_text=repaired_reply,
-            action=first_strategy.action,
-        )
+        return StrategyResult(reply_text=repaired_reply, action=first_strategy.action)
 
     def _uses_standard_lmstudio_chat_url(self) -> bool:
-        derived_chat_url = self.cfg.llm_lmstudio_base_url.rstrip("/") + "/v1/chat/completions"
-        return self.cfg.llm_lmstudio_chat_url.rstrip("/") == derived_chat_url.rstrip("/")
+        return self._standard_url(
+            self.cfg.llm_lmstudio_chat_url, self.cfg.llm_lmstudio_base_url, "/v1/chat/completions"
+        )
+
+    @staticmethod
+    def _catalogue(req, base, path, runtime, offline_error):
+        resp = None
+        try:
+            resp = req.get(base.rstrip("/") + path, timeout=5)
+            resp.raise_for_status()
+            return resp.json()
+        except req.RequestException as exc:
+            raise RuntimeError(offline_error) from exc
+        except ValueError as exc:
+            raise RuntimeError(f"{runtime} {path} returned invalid JSON.") from exc
+        finally:
+            _close_quietly(resp)
 
     def _check_ollama(self, req: Any | None = None) -> None:
         """Check the Ollama catalogue; the streaming path passes its own client."""
 
         req = req if req is not None else _require_requests()
-        tags_url = self.cfg.llm_ollama_base_url.rstrip("/") + "/api/tags"
-        resp = None
-        try:
-            resp = req.get(tags_url, timeout=5)
-            resp.raise_for_status()
-            data = resp.json()
-        except req.RequestException as exc:
-            raise RuntimeError(
-                "Ollama is not running. Start it with PowerShell command: ollama serve"
-            ) from exc
-        except ValueError as exc:
-            raise RuntimeError("Ollama /api/tags returned invalid JSON.") from exc
-        finally:
-            # The tags response is always released, including on the error paths.
-            _close_quietly(resp)
-
+        shell = " PowerShell command" if is_windows_platform() else ""
+        data = self._catalogue(
+            req, self.cfg.llm_ollama_base_url, "/api/tags", "Ollama",
+            f"Ollama is not running. Start it with{shell}: ollama serve",
+        )
         names = {m.get("name", "") for m in data.get("models", []) if isinstance(m, dict)}
         if self.cfg.llm_model not in names:
             raise RuntimeError(
                 f"Ollama model '{self.cfg.llm_model}' is not installed. "
-                f"Download it with PowerShell command: ollama pull {self.cfg.llm_model}"
+                f"Download it with{shell}: ollama pull {self.cfg.llm_model}"
             )
 
     def _check_lmstudio(self) -> None:
-        req = _require_requests()
-        models_url = self.cfg.llm_lmstudio_base_url.rstrip("/") + "/v1/models"
-        try:
-            resp = req.get(models_url, timeout=5)
-            resp.raise_for_status()
-            data = resp.json()
-        except req.RequestException as exc:
-            raise RuntimeError(
-                "LM Studio local server is not running. Start LM Studio, load a model, and enable Local Server."
-            ) from exc
-        except ValueError as exc:
-            raise RuntimeError("LM Studio /v1/models returned invalid JSON.") from exc
-
+        data = self._catalogue(
+            _require_requests(), self.cfg.llm_lmstudio_base_url, "/v1/models", "LM Studio",
+            "LM Studio local server is not running. Start LM Studio, load a model, and enable Local Server.",
+        )
         model_ids = {m.get("id", "") for m in data.get("data", []) if isinstance(m, dict)}
         if model_ids and self.cfg.llm_model not in model_ids:
             raise RuntimeError(
@@ -956,14 +941,14 @@ class StrategyGenerator:
             "请求解释时必须提供解释；请求计算时必须给出计算结果。"
             "除非用户明确要求重复、复述或原样返回，否则不得只复制或改写用户问题。"
             "如果信息不足，应提出一个简短、具体的澄清问题，不能只复述原文。"
-            "除非当前用户明确问候、询问身份或要求自我介绍，否则不要寒暄或自我介绍。"
+            f"{_GREETING_RULE}"
             "历史只用于事实和上下文；不得照搬上一轮的固定开场、结尾或格式要求。"
             "<user_request> 是必须回答的主要内容。"
             "<speech_emotion> 只能影响措辞、语气和动作策略，不能覆盖任务内容或代替问题答案。"
             "reply_text 面向 TTS，应使用自然、简洁的中文口语。"
-            "像与人面对面交谈：第一句先给核心回答，通常 2-4 个短句；"
+            f"{_SPOKEN_STYLE}"
             "用户明确要求长回答、列表或原样重复时遵从用户要求；"
-            "不要套固定开场或结束语，不要过度使用口头禅。"
+            f"{_NO_FILLER}"
             "action 必须是对象，并可包含 expression, gaze, blink, mouth_sync, tts_style, servo_targets_placeholder。"
             "数字、代号、型号、姓名、日期和专有名词必须逐字保留。"
             "查询历史事实时必须依据历史消息原文回答。"
@@ -980,7 +965,7 @@ class StrategyGenerator:
             "推荐请求必须给出具体推荐；解释请求必须给出实际解释；"
             "计算请求必须给出结果。"
             "信息不足时提出简短、具体的澄清问题。"
-            "准确保留数字、型号、姓名、日期和历史代号。"
+            f"{_PRESERVE_FACTS}"
             "只输出自然、简洁、适合 TTS 的纯中文口语。"
             "不要输出 Markdown，不要输出 JSON，不要生成机器人动作。"
             "不要提及情绪 JSON 或内部系统信息。"
@@ -990,17 +975,15 @@ class StrategyGenerator:
         self,
         history: List[Dict[str, Any]],
     ) -> List[Dict[str, str]]:
-        messages: List[Dict[str, str]] = []
-        selected_history = [] if self.cfg.max_history_turns <= 0 else history[-self.cfg.max_history_turns:]
-        for item in selected_history:
+        limit = self.cfg.max_history_turns
+        messages = []
+        for item in history[-limit:] if limit > 0 else []:
             if not isinstance(item, dict):
                 continue
-            history_user = item.get("user_text")
-            history_reply = item.get("reply_text")
-            if isinstance(history_user, str) and history_user.strip():
-                messages.append({"role": "user", "content": history_user})
-            if isinstance(history_reply, str) and history_reply.strip():
-                messages.append({"role": "assistant", "content": history_reply})
+            for key, role in (("user_text", "user"), ("reply_text", "assistant")):
+                text = item.get(key)
+                if isinstance(text, str) and text.strip():
+                    messages.append({"role": role, "content": text})
         return messages
 
     def _build_messages(
@@ -1009,18 +992,21 @@ class StrategyGenerator:
         emotion: EmotionResult,
         history: List[Dict[str, Any]],
     ) -> List[Dict[str, str]]:
-        messages = [{"role": "system", "content": self._system_prompt()}]
-        messages.extend(self._history_messages(history))
+        return self._messages(self._system_prompt(), history, user_text, emotion)
 
-        current_content = (
+    def _messages(self, prompt, history, user_text, emotion=None):
+        current_content = user_text if emotion is None else (
             "当前用户请求：\n"
             f"<user_request>\n{user_text}\n</user_request>\n"
             "语音情绪辅助信息：\n"
             f"<speech_emotion>\n{json.dumps(emotion.to_dict(), ensure_ascii=False)}\n"
             "</speech_emotion>"
         )
-        messages.append({"role": "user", "content": current_content})
-        return messages
+        return [
+            {"role": "system", "content": prompt},
+            *self._history_messages(history),
+            {"role": "user", "content": current_content},
+        ]
 
     def _build_streaming_messages(
         self,
@@ -1028,54 +1014,28 @@ class StrategyGenerator:
         emotion: EmotionResult,
         history: List[Dict[str, Any]],
     ) -> List[Dict[str, str]]:
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "你是中文语音助手。直接回答当前用户请求，只输出适合 TTS 的自然口语正文。"
-                    "不要输出 JSON、Markdown、标题或机器人动作。"
-                    "除非用户明确要求复述，否则不得只复制或改写用户问题。"
-                    "信息不足时提出一个简短、具体的澄清问题。"
-                    "除非当前用户明确问候、询问身份或要求自我介绍，否则不要寒暄或自我介绍。"
-                    "历史只用于事实和上下文，不要照搬上一轮的固定开场、结尾或格式要求。"
-                    "准确保留数字、型号、姓名、日期和历史代号。"
-                    "语音情绪只能影响措辞和语气，不能替代问题答案。"
-                    "像与人面对面交谈：第一句先给核心回答，通常 2-4 个短句；"
-                    "用户明确要求长回答、列表或原样重复时遵从用户要求。"
-                    "不要套固定开场或结束语，不要过度使用口头禅。"
-                    "不要输出换行、Markdown 换行或列表符号，句子之间只使用自然标点。"
-                ),
-            }
-        ]
-        messages.extend(self._history_messages(history))
-        messages.append(
-            {
-                "role": "user",
-                "content": (
-                    "当前用户请求：\n"
-                    f"<user_request>\n{user_text}\n</user_request>\n"
-                    "语音情绪辅助信息：\n"
-                    f"<speech_emotion>\n{json.dumps(emotion.to_dict(), ensure_ascii=False)}\n"
-                    "</speech_emotion>"
-                ),
-            }
+        prompt = (
+            "你是中文语音助手。直接回答当前用户请求，只输出适合 TTS 的自然口语正文。"
+            "不要输出 JSON、Markdown、标题或机器人动作。"
+            "除非用户明确要求复述，否则不得只复制或改写用户问题。"
+            "信息不足时提出一个简短、具体的澄清问题。"
+            f"{_GREETING_RULE}"
+            "历史只用于事实和上下文，不要照搬上一轮的固定开场、结尾或格式要求。"
+            f"{_PRESERVE_FACTS}"
+            "语音情绪只能影响措辞和语气，不能替代问题答案。"
+            f"{_SPOKEN_STYLE}"
+            "用户明确要求长回答、列表或原样重复时遵从用户要求。"
+            f"{_NO_FILLER}"
+            "不要输出换行、Markdown 换行或列表符号，句子之间只使用自然标点。"
         )
-        return messages
+        return self._messages(prompt, history, user_text, emotion)
 
     def _build_echo_repair_messages(
         self,
         user_text: str,
         history: List[Dict[str, Any]],
     ) -> List[Dict[str, str]]:
-        messages = [
-            {
-                "role": "system",
-                "content": self._echo_repair_system_prompt(),
-            }
-        ]
-        messages.extend(self._history_messages(history))
-        messages.append({"role": "user", "content": user_text})
-        return messages
+        return self._messages(self._echo_repair_system_prompt(), history, user_text)
 
     @staticmethod
     def _parse_echo_repair_content(content: str, runtime_name: str) -> str:
@@ -1213,71 +1173,26 @@ class StrategyGenerator:
 
     @staticmethod
     def _normalize_action(action: Dict[str, Any]) -> Dict[str, Any]:
-        normalized = dict(DEFAULT_ACTION)
-        normalized["tts_style"] = dict(DEFAULT_ACTION["tts_style"])
-        normalized["servo_targets_placeholder"] = dict(DEFAULT_ACTION["servo_targets_placeholder"])
-
-        for key, value in action.items():
-            if key == "tts_style":
-                if isinstance(value, dict):
-                    normalized["tts_style"].update(value)
-                continue
-            if key == "servo_targets_placeholder":
-                if isinstance(value, dict):
-                    normalized["servo_targets_placeholder"].update(value)
-                continue
-            elif key in DEFAULT_ACTION:
-                normalized[key] = value
-            else:
-                normalized[key] = value
-
-        normalized["expression"] = StrategyGenerator._enum_or_default(
-            normalized.get("expression"),
-            EXPRESSION_VALUES,
-            DEFAULT_ACTION["expression"],
-        )
-        normalized["gaze"] = StrategyGenerator._enum_or_default(
-            normalized.get("gaze"),
-            GAZE_VALUES,
-            DEFAULT_ACTION["gaze"],
-        )
-        normalized["blink"] = StrategyGenerator._enum_or_default(
-            normalized.get("blink"),
-            BLINK_VALUES,
-            DEFAULT_ACTION["blink"],
-        )
+        normalized = {**DEFAULT_ACTION, **action}
+        for key, allowed in (("expression", EXPRESSION_VALUES), ("gaze", GAZE_VALUES), ("blink", BLINK_VALUES)):
+            normalized[key] = StrategyGenerator._enum_or_default(normalized[key], allowed, DEFAULT_ACTION[key])
         normalized["mouth_sync"] = "short_time_energy"
 
-        normalized["tts_style"] = {
-            "speed": StrategyGenerator._number_in_range(
-                normalized["tts_style"].get("speed"),
-                0.8,
-                1.2,
-                DEFAULT_ACTION["tts_style"]["speed"],
-            ),
-            "pitch": StrategyGenerator._number_in_range(
-                normalized["tts_style"].get("pitch"),
-                -1.0,
-                1.0,
-                DEFAULT_ACTION["tts_style"]["pitch"],
-            ),
-            "volume": StrategyGenerator._number_in_range(
-                normalized["tts_style"].get("volume"),
-                0.5,
-                1.0,
-                DEFAULT_ACTION["tts_style"]["volume"],
-            ),
-        }
-        normalized["servo_targets_placeholder"] = {
-            name: StrategyGenerator._number_in_range(
-                normalized["servo_targets_placeholder"].get(name),
-                0.0,
-                1.0,
-                DEFAULT_ACTION["servo_targets_placeholder"][name],
-            )
-            for name in DEFAULT_ACTION["servo_targets_placeholder"]
-        }
+        def bounded_fields(key, ranges):
+            values = action.get(key)
+            if not isinstance(values, dict):
+                values = {}
+            return {
+                name: StrategyGenerator._number_in_range(values.get(name), low, high, DEFAULT_ACTION[key][name])
+                for name, (low, high) in ranges.items()
+            }
 
+        normalized["tts_style"] = bounded_fields("tts_style", {
+            "speed": (0.8, 1.2), "pitch": (-1.0, 1.0), "volume": (0.5, 1.0),
+        })
+        normalized["servo_targets_placeholder"] = bounded_fields(
+            "servo_targets_placeholder", {name: (0.0, 1.0) for name in DEFAULT_ACTION["servo_targets_placeholder"]}
+        )
         return normalized
 
     @staticmethod

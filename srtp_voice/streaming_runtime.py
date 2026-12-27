@@ -41,6 +41,7 @@ from .streaming_tts import (
 )
 from .tts import TTSAdapter
 from .types import EmotionResult, StrategyResult
+from .utils import close_quietly, require_int
 
 
 class TurnCancelledError(RuntimeError):
@@ -74,8 +75,7 @@ class StreamingTurnController:
         history_maxsize: int = 2048,
         id_factory: Callable[[], str] | None = None,
     ) -> None:
-        if history_maxsize < 1:
-            raise ValueError("history_maxsize must be at least 1")
+        require_int(history_maxsize, "history_maxsize", positive=True)
         self.event_sink = event_sink
         self.cancel_hook = cancel_hook
         self._id_factory = id_factory or (lambda: uuid.uuid4().hex)
@@ -117,7 +117,8 @@ class StreamingTurnController:
             factory = self._factories[turn_id]
             event = factory.emit(event_type, payload)
             self._tracker.observe(event)
-        self._store_and_publish(event)
+            self._store_locked(event)
+        self._publish(event)
         return event
 
     def cancel_active(
@@ -136,9 +137,10 @@ class StreamingTurnController:
             handle.cancelled.set()
             event = factory.emit(StreamEventType.TURN_CANCELLED, {"reason": reason})
             self._tracker.observe(event)
+            self._store_locked(event)
             self._active = None
             self._factories.pop(handle.turn_id, None)
-        self._store_and_publish(event)
+        self._publish(event)
         if self.cancel_hook is not None:
             self.cancel_hook(handle.turn_id)
         snapshot = self._tracker.finish_turn(handle.turn_id)
@@ -200,16 +202,19 @@ class StreamingTurnController:
         with self._lock:
             return self._last_turn_snapshot
 
-    def _store_and_publish(self, event: StreamEvent) -> None:
-        with self._lock:
-            if len(self._history) == self._history.maxlen:
-                self.dropped_history_events += 1
-            self._history.append(event)
+    def _store_locked(self, event: StreamEvent) -> None:
+        # Append under the sequence lock. User callbacks must run after unlock.
+        if len(self._history) == self._history.maxlen:
+            self.dropped_history_events += 1
+        self._history.append(event)
+
+    def _publish(self, event: StreamEvent) -> None:
         if self.event_sink is not None:
             try:
                 self.event_sink(event)
             except Exception:
-                self.sink_failures += 1
+                with self._lock:
+                    self.sink_failures += 1
 
 
 class StreamingResponseRuntime:
@@ -262,8 +267,10 @@ class StreamingResponseRuntime:
                 queue_maxsize=cfg.stream_tts_queue_size,
                 temp_parent=temp_parent,
                 player=player,
+                output_device=cfg.audio_output_device,
                 playback_enabled=playback_enabled,
                 on_audio_ready=self._on_audio_ready,
+                on_first_audio_byte=self._on_first_audio_byte,
                 on_playback_started=self._on_playback_started,
                 on_playback_finished=self._on_playback_finished,
                 on_error=self._on_tts_error,
@@ -297,15 +304,7 @@ class StreamingResponseRuntime:
         return self.tts
 
     def _release_owned_resource(self) -> None:
-        owned = self._owned_resource()
-        if owned is None:
-            return
-        close = getattr(owned, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:  # noqa: BLE001 - shutdown must not raise
-                pass
+        close_quietly(self._owned_resource())
         self._owned_streaming_resource = None
 
     def begin_turn(self) -> TurnHandle:
@@ -314,8 +313,9 @@ class StreamingResponseRuntime:
                 raise RuntimeError("StreamingResponseRuntime is closed")
             handle = self.controller.start_turn()
             with self._archive_lock:
-                self._audio_by_turn[handle.turn_id] = []
-                self._lip_sync_by_turn[handle.turn_id] = []
+                if not handle.cancelled.is_set():
+                    self._audio_by_turn[handle.turn_id] = []
+                    self._lip_sync_by_turn[handle.turn_id] = []
             return handle
 
     def emit(
@@ -517,11 +517,7 @@ class StreamingResponseRuntime:
 
             self._tts_worker.join()
             self._raise_if_cancelled(handle)
-            failures = [
-                failure
-                for failure in self._tts_worker.failures
-                if failure.turn_id == handle.turn_id
-            ]
+            failures = [f for f in self._tts_worker.failures if f.turn_id == handle.turn_id]
             if failures:
                 raise RuntimeError(
                     "Incremental TTS failed: "
@@ -532,11 +528,7 @@ class StreamingResponseRuntime:
             if not audio_chunks:
                 raise RuntimeError("Incremental TTS produced no audio chunks")
             _write_combined_wav(reply_audio, audio_chunks)
-            lip_sync = _merge_lip_sync(
-                handle.turn_id,
-                audio_chunks,
-                lip_sync_chunks,
-            )
+            lip_sync = _merge_lip_sync(handle.turn_id, audio_chunks, lip_sync_chunks)
             final_action = self.generator.default_stream_action()
             if action:
                 final_action.update(action)
@@ -584,6 +576,13 @@ class StreamingResponseRuntime:
     def tts_backpressure_events(self) -> int:
         return self._tts_worker.backpressure_events
 
+    def warmup_llm(self) -> bool:
+        with self._shutdown_lock:
+            if self._closed or self.controller.active_turn_id is not None:
+                raise RuntimeError("LLM warmup requires an open, idle runtime")
+            warmup = getattr(self.generator, "warmup", None)
+            return bool(warmup()) if callable(warmup) else False
+
     def warmup_tts(self) -> bool:
         """Warm the owned Piper session once, before the first Listening turn.
 
@@ -615,6 +614,8 @@ class StreamingResponseRuntime:
                 return
             self._closed = True
             try:
+                if not drain and self.tts is not self._caller_tts and isinstance(self.tts, TTSAdapter):
+                    self.tts.request_shutdown()
                 self.cancel_current(reason="runtime_closed")
             finally:
                 try:
@@ -635,16 +636,10 @@ class StreamingResponseRuntime:
         self._raise_if_cancelled(handle)
         if not is_speakable_text(sentence.text):
             return
-        self.emit(
-            handle,
-            StreamEventType.SENTENCE_READY,
-            {"text": sentence.text, "chunk_sequence": sentence.sequence_id},
-        )
-        self.emit(
-            handle,
-            StreamEventType.TTS_STARTED,
-            {"chunk_sequence": sentence.sequence_id},
-        )
+        self.emit(handle, StreamEventType.SENTENCE_READY, {
+            "text": sentence.text, "chunk_sequence": sentence.sequence_id,
+        })
+        self.emit(handle, StreamEventType.TTS_STARTED, {"chunk_sequence": sentence.sequence_id})
         if not self._tts_worker.submit(sentence, block=True):  # pragma: no cover
             raise RuntimeError("Incremental TTS queue rejected a sentence chunk")
 
@@ -663,6 +658,12 @@ class StreamingResponseRuntime:
                 self._audio_by_turn.pop(turn_id, None)
                 self._lip_sync_by_turn.pop(turn_id, None)
 
+    def _on_first_audio_byte(self, chunk: TextChunk, size: int) -> None:
+        self.controller.emit(
+            chunk.turn_id, StreamEventType.FIRST_AUDIO_BYTE,
+            {"chunk_sequence": chunk.sequence_id, "pcm_bytes": size},
+        )
+
     def _on_audio_ready(self, result: SynthesizedSpeechChunk) -> None:
         event = self.controller.emit(
             result.turn_id,
@@ -672,21 +673,19 @@ class StreamingResponseRuntime:
         if event is None:
             return
         with self._archive_lock:
-            self._audio_by_turn.setdefault(result.turn_id, []).append(result.audio)
-            self._lip_sync_by_turn.setdefault(result.turn_id, []).append(result.lip_sync)
+            # An event sink may have cancelled this turn before emit returned.
+            if result.turn_id in self._audio_by_turn:
+                self._audio_by_turn[result.turn_id].append(result.audio)
+                self._lip_sync_by_turn[result.turn_id].append(result.lip_sync)
 
     def _on_playback_started(self, result: SynthesizedSpeechChunk) -> None:
         self.controller.emit(
-            result.turn_id,
-            StreamEventType.PLAYBACK_STARTED,
-            {"chunk_sequence": result.sequence},
+            result.turn_id, StreamEventType.PLAYBACK_STARTED, {"chunk_sequence": result.sequence}
         )
 
     def _on_playback_finished(self, result: SynthesizedSpeechChunk) -> None:
         self.controller.emit(
-            result.turn_id,
-            StreamEventType.PLAYBACK_FINISHED,
-            {"chunk_sequence": result.sequence},
+            result.turn_id, StreamEventType.PLAYBACK_FINISHED, {"chunk_sequence": result.sequence}
         )
 
     def _on_tts_error(self, failure: StreamingTTSFailure) -> None:
@@ -713,6 +712,33 @@ class StreamingResponseRuntime:
         return audio, lip_sync
 
 
+def capture_with_ser(cfg, asr, runtime, handle, output_wav, ser, **kwargs) -> tuple[str, Future | None]:
+    """Overlap only the lightweight predictor. Smoothing stays on the turn thread."""
+    if not cfg.stream_parallel_ser or cfg.ser_backend.strip().lower() != "heuristic":
+        return capture_streaming_microphone(cfg, asr, runtime, handle, output_wav, **kwargs), None
+
+    pending = None
+    previous = getattr(ser, "last_fused_result", None)
+    accepted = False
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="srtp-streaming-ser") as worker:
+            def start_prediction():
+                nonlocal pending
+                pending = worker.submit(ser.predict, output_wav)
+
+            text = capture_streaming_microphone(
+                cfg, asr, runtime, handle, output_wav, before_finalize=start_prediction, **kwargs
+            )
+        # The worker has exited, including on empty ASR and decoding errors.
+        # Defer SER exceptions to the normal Thinking stage.
+        StreamingResponseRuntime._raise_if_cancelled(handle)
+        accepted = bool(text.strip())
+        return text, pending if accepted else None
+    finally:
+        if not accepted and pending is not None and hasattr(ser, "last_fused_result"):
+            ser.last_fused_result = previous
+
+
 def capture_streaming_microphone(
     cfg: AppConfig,
     asr: ASRAdapter,
@@ -721,6 +747,7 @@ def capture_streaming_microphone(
     output_wav: Path,
     *,
     sounddevice_module: Any | None = None,
+    before_finalize: Callable[[], None] | None = None,
 ) -> str:
     """Capture one VAD-delimited utterance and return only its final ASR text."""
 
@@ -742,11 +769,19 @@ def capture_streaming_microphone(
         queue_maxsize=cfg.stream_audio_queue_size,
         turn_id=handle.turn_id,
         sounddevice_module=sounddevice_module,
+        device=cfg.audio_input_device,
+        input_rate=cfg.audio_input_sample_rate,
     )
     max_frames = max(1, ceil(cfg.max_record_seconds * 1000 / cfg.frame_ms))
     completed_pcm16: bytes | None = None
     partial_future: Future[TextChunk | None] | None = None
     last_partial_submit = float("-inf")
+
+    def publish_partial(partial):
+        if partial is not None:
+            runtime.emit(handle, StreamEventType.ASR_PARTIAL, {
+                "text": partial.text, "asr_sequence": partial.sequence_id,
+            })
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="srtp-streaming-asr") as executor:
         with microphone:
@@ -766,20 +801,11 @@ def capture_streaming_microphone(
                 if partial_future is not None and partial_future.done():
                     partial = partial_future.result()
                     partial_future = None
-                    if partial is not None:
-                        runtime.emit(
-                            handle,
-                            StreamEventType.ASR_PARTIAL,
-                            {"text": partial.text, "asr_sequence": partial.sequence_id},
-                        )
+                    publish_partial(partial)
                 # Endpoint handling must precede partial scheduling: a new
                 # snapshot here would delay final ASR by a full extra decode.
-                if update.vad_stopped:
-                    runtime.emit(handle, StreamEventType.VAD_STOPPED)
-                    completed_pcm16 = update.completed_pcm16
-                    break
-                if frame_number >= max_frames:
-                    final_update = collector.finish()
+                if update.vad_stopped or frame_number >= max_frames:
+                    final_update = update if update.vad_stopped else collector.finish()
                     if final_update.vad_stopped:
                         runtime.emit(handle, StreamEventType.VAD_STOPPED)
                         completed_pcm16 = final_update.completed_pcm16
@@ -803,18 +829,16 @@ def capture_streaming_microphone(
                     last_partial_submit = now
 
         if partial_future is not None:
-            partial = partial_future.result()
-            if partial is not None:
-                runtime.emit(
-                    handle,
-                    StreamEventType.ASR_PARTIAL,
-                    {"text": partial.text, "asr_sequence": partial.sequence_id},
-                )
+            publish_partial(partial_future.result())
 
     if not completed_pcm16:
         raise NoSpeechDetectedError("流式 VAD 未检测到有效语音")
     write_pcm16_wav(output_wav, completed_pcm16, sample_rate=cfg.sample_rate)
+    StreamingResponseRuntime._raise_if_cancelled(handle)
+    if before_finalize is not None:
+        before_finalize()
     final = asr_session.finalize(completed_pcm16)
+    StreamingResponseRuntime._raise_if_cancelled(handle)
     if final is None:  # pragma: no cover - one finalize call in this workflow
         raise RuntimeError("Streaming ASR did not produce a final result")
     runtime.emit(
@@ -832,12 +856,7 @@ _TOKEN_STREAM_END = object()
 def _close_token_source(source: Any) -> None:
     """Close a token source once, never replacing a cancellation or failure."""
 
-    close_source = getattr(source, "close", None)
-    if callable(close_source):
-        try:
-            close_source()
-        except Exception:
-            pass
+    close_quietly(source)
 
 
 def _pump_tokens(
@@ -859,6 +878,14 @@ def _pump_tokens(
     are never swallowed here.
     """
 
+    def deliver(item):
+        while not stop_event.is_set():
+            try:
+                target.put(item, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+
     try:
         iterator = iter(source)
         while not stop_event.is_set():
@@ -866,19 +893,9 @@ def _pump_tokens(
                 token = next(iterator)
             except StopIteration:
                 break
-            while not stop_event.is_set():
-                try:
-                    target.put(token, timeout=0.05)
-                    break
-                except queue.Full:
-                    continue
+            deliver(token)
     except BaseException as exc:  # delivered to the consumer, never swallowed
-        while not stop_event.is_set():
-            try:
-                target.put(exc, timeout=0.05)
-                break
-            except queue.Full:
-                continue
+        deliver(exc)
     finally:
         _close_token_source(source)
         if not stop_event.is_set():

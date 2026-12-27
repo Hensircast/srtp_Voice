@@ -4,16 +4,17 @@ import queue
 import tempfile
 import threading
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil, isfinite
 from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Iterator
 
 from .asr import ASRAdapter
-from .audio_io import write_pcm16_wav
+from .audio_io import PCM16FrameResampler, _quantile, device_options, open_at_input_rate, write_pcm16_wav
 from .config import AppConfig
 from .streaming import AudioChunk, TextChunk
+from .utils import close_quietly, require_int, require_positive_seconds
 from .vad import EnergyVAD
 
 
@@ -29,8 +30,7 @@ class BoundedAudioFrameQueue:
         turn_id: str = "",
         clock: Callable[[], float] | None = None,
     ) -> None:
-        if maxsize < 1:
-            raise ValueError("audio frame queue maxsize must be at least 1")
+        require_int(maxsize, "audio frame queue maxsize", positive=True)
         self.sample_rate = sample_rate
         self.channels = channels
         self.turn_id = turn_id
@@ -48,23 +48,22 @@ class BoundedAudioFrameQueue:
             sequence = self._next_sequence
             self._next_sequence += 1
             timestamp = float(self._clock())
-        if not isfinite(timestamp):
-            raise ValueError("audio frame clock returned a non-finite value")
-        chunk = AudioChunk(
-            pcm16=bytes(pcm16),
-            sample_rate=self.sample_rate,
-            channels=self.channels,
-            timestamp_ms=int(timestamp * 1000),
-            turn_id=self.turn_id,
-            sequence_id=sequence,
-        )
-        try:
-            self._queue.put_nowait(chunk)
-            return True
-        except queue.Full:
-            with self._lock:
+            if not isfinite(timestamp):
+                raise ValueError("audio frame clock returned a non-finite value")
+            chunk = AudioChunk(
+                pcm16=bytes(pcm16),
+                sample_rate=self.sample_rate,
+                channels=self.channels,
+                timestamp_ms=int(timestamp * 1000),
+                turn_id=self.turn_id,
+                sequence_id=sequence,
+            )
+            try:
+                self._queue.put_nowait(chunk)
+                return True
+            except queue.Full:
                 self.dropped_frames += 1
-            return False
+                return False
 
     def get(self, timeout: float | None = None) -> AudioChunk:
         return self._queue.get(timeout=timeout)
@@ -96,6 +95,8 @@ class MicrophoneFrameStream:
         queue_maxsize: int = 32,
         turn_id: str = "",
         sounddevice_module: Any | None = None,
+        device: int | str | None = None,
+        input_rate: int | str | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.sample_rate = sample_rate
@@ -108,6 +109,8 @@ class MicrophoneFrameStream:
             clock=clock,
         )
         self._sounddevice = sounddevice_module
+        self.device = device
+        self.input_rate = input_rate
         self._stream: Any | None = None
         self._stopped = threading.Event()
         self.callback_calls = 0
@@ -126,37 +129,53 @@ class MicrophoneFrameStream:
                 ) from exc
             self._sounddevice = sounddevice_module
         self._stopped.clear()
-        self._stream = self._sounddevice.RawInputStream(
-            samplerate=self.sample_rate,
-            channels=1,
-            dtype="int16",
-            blocksize=self.frame_samples,
-            callback=self._callback,
+
+        def start_at(rate):
+            stream = self._sounddevice.RawInputStream(
+                samplerate=rate, channels=1, dtype="int16",
+                blocksize=ceil(self.frame_samples * rate / self.sample_rate),
+                callback=self._callback, **device_options(self.device),
+            )
+            self.frames.sample_rate = rate
+            try:
+                stream.start()
+            except BaseException:
+                self.frames.sample_rate = self.sample_rate
+                close_quietly(stream)
+                raise
+            return stream
+
+        self._stream = open_at_input_rate(
+            self._sounddevice, self.sample_rate, self.input_rate, self.device, start_at
         )
-        self._stream.start()
 
     def stop(self) -> None:
-        stream = self._stream
-        if stream is None:
-            self.frames.close()
-            self._stopped.set()
-            return
+        stream, self._stream = self._stream, None
         try:
-            stream.stop()
+            if stream is not None:
+                try:
+                    stream.stop()
+                finally:
+                    stream.close()
         finally:
-            stream.close()
-            self._stream = None
             self.frames.close()
             self._stopped.set()
 
     def chunks(self, *, timeout: float = 0.1) -> Iterator[AudioChunk]:
+        converter = PCM16FrameResampler(self.frames.sample_rate, self.sample_rate, self.frame_samples)
+        sequence = 0
         while not self._stopped.is_set() or not self.frames.empty:
             try:
                 chunk = self.frames.get(timeout=timeout)
             except queue.Empty:
                 continue
             try:
-                yield chunk
+                if chunk.sample_rate == self.sample_rate:
+                    yield chunk
+                else:
+                    for frame in converter.feed(chunk.pcm16):
+                        yield replace(chunk, pcm16=frame, sample_rate=self.sample_rate, sequence_id=sequence)
+                        sequence += 1
             finally:
                 self.frames.task_done()
 
@@ -247,11 +266,7 @@ class StreamingUtteranceCollector:
                 self._configure_vad()
             return VADStreamUpdate()
 
-        result = (
-            self._release_vad.predict(frame.pcm16)
-            if self._started
-            else self._start_vad.predict(frame.pcm16)
-        )
+        result = (self._release_vad if self._started else self._start_vad).predict(frame.pcm16)
         if not self._started:
             self._pre_roll.append(frame.pcm16)
             if result.is_speech:
@@ -266,26 +281,15 @@ class StreamingUtteranceCollector:
             return VADStreamUpdate()
 
         self._recorded.append(frame.pcm16)
-        if result.is_speech:
-            self._silence_frames = 0
-        else:
-            self._silence_frames += 1
-            if self._silence_frames >= self.silence_frames_needed:
-                self._completed = True
-                return VADStreamUpdate(
-                    vad_stopped=True,
-                    completed_pcm16=b"".join(self._recorded),
-                )
-        return VADStreamUpdate()
+        self._silence_frames = 0 if result.is_speech else self._silence_frames + 1
+        return self.finish() if self._silence_frames >= self.silence_frames_needed else VADStreamUpdate()
 
     def finish(self) -> VADStreamUpdate:
         if self._completed or not self._started:
             return VADStreamUpdate()
         self._completed = True
-        return VADStreamUpdate(
-            vad_stopped=True,
-            completed_pcm16=b"".join(self._recorded),
-        )
+        # Final-only mode never requests a preview snapshot.
+        return VADStreamUpdate(vad_stopped=True, completed_pcm16=b"".join(self._recorded))
 
     @property
     def partial_ready(self) -> bool:
@@ -301,12 +305,7 @@ class StreamingUtteranceCollector:
         return b"".join(self._recorded)
 
     def _configure_vad(self) -> None:
-        ordered = sorted(self._calibration_rms)
-        if ordered:
-            index = max(0, min(len(ordered) - 1, ceil(len(ordered) * 0.95) - 1))
-            noise_floor = ordered[index]
-        else:
-            noise_floor = 0.0
+        noise_floor = _quantile(self._calibration_rms, 0.95)
         start_threshold = max(self.threshold, noise_floor * self.noise_multiplier)
         self._start_vad = EnergyVAD(start_threshold)
         self._release_vad = EnergyVAD(start_threshold * self.release_ratio)
@@ -374,8 +373,7 @@ class IncrementalASRSession:
     ) -> None:
         if not turn_id:
             raise ValueError("IncrementalASRSession requires a non-empty turn_id")
-        if partial_interval_seconds <= 0 or not isfinite(partial_interval_seconds):
-            raise ValueError("partial_interval_seconds must be finite and greater than zero")
+        require_positive_seconds(partial_interval_seconds, "partial_interval_seconds")
         self.transcribe_pcm16 = transcribe_pcm16
         self.turn_id = turn_id
         self.partial_interval_seconds = partial_interval_seconds

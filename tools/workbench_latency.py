@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib
-import inspect
 import ipaddress
 import json
 import math
@@ -25,18 +23,20 @@ import os
 import platform
 import re
 import subprocess
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from srtp_voice.config import AppConfig
-from srtp_voice.streaming import sanitize_llm_diagnostics
+from srtp_voice.streaming import (
+    _LATENCY_INTERVALS, _TIMING_MARKS, _percentile as sample_percentile, sanitize_llm_diagnostics,
+)
 
 from .workbench import (
     PathEscapeError,
     PROJECT_ROOT,
+    SAFE_ID as _SAFE_TOKEN,
     is_within_project,
     resolve_project_path,
     resolve_project_path_or_escape,
@@ -48,94 +48,38 @@ MEASUREMENT_KINDS = ("real", "simulated", "unknown")
 SNAPSHOT_KIND = "srtp.workbench.capture_snapshot/v1"
 
 METRICS_KEYS: tuple[str, ...] = (
-    "summary",
-    "turns",
-    "last_turn",
-    "late_events",
-    "dropped_event_history",
-    "tts_backpressure_events",
-    "cancelled",
-    "failed",
+    "summary", "turns", "last_turn", "late_events", "dropped_event_history",
+    "tts_backpressure_events", "cancelled", "failed",
 )
 
 SUMMARY_STATS = ("count", "min", "p50", "p95", "max")
 
 # Non-sensitive configuration that is safe to record and compare.
 CONFIG_KEYS: tuple[str, ...] = (
-    "sample_rate",
-    "vad_backend",
-    "asr_backend",
-    "asr_model",
-    "ser_backend",
-    "tts_backend",
-    "llm_backend",
-    "llm_model",
-    "llm_ollama_base_url",
-    "llm_ollama_chat_url",
-    "llm_lmstudio_base_url",
-    "llm_lmstudio_chat_url",
-    "frame_ms",
-    "silence_ms",
-    "max_record_seconds",
-    "tts_piper_persistent",
-    "stream_natural_boundaries",
-    "stream_tts_warmup",
-    "stream_asr_in_memory",
-    "stream_asr_partials_enabled",
-    "stream_llm_reuse_connections",
-    # Latency-affecting, non-sensitive settings added by the PR24 review fix.
-    "asr_cpu_threads",
-    "asr_beam_size",
-    "asr_device",
-    "asr_compute_type",
-    "asr_language",
-    "asr_vad_filter",
-    "asr_min_silence_ms",
-    "asr_condition_on_previous_text",
-    "tts_voice",
-    "tts_piper_model",
-    "tts_piper_exe",
-    "tts_piper_config",
-    "tts_piper_use_json_input",
-    "tts_piper_timeout_seconds",
-    "tts_piper_extra_args",
-    "tts_piper_espeak_data",
-    "stream_sentence_max_wait_seconds",
-    "stream_audio_queue_size",
-    "stream_tts_queue_size",
-    "stream_sentence_min_chars",
-    "stream_sentence_max_chars",
-    "stream_asr_partial_interval_seconds",
-    "stream_barge_in_enabled",
-    "min_speech_ms",
-    "pre_roll_ms",
-    "vad_calibration_ms",
-    "vad_threshold",
-    "vad_noise_multiplier",
-    "vad_release_ratio",
-    "llm_temperature",
-    "llm_context_tokens",
-    "llm_timeout_seconds",
-    "llm_fallback_to_mock",
-    "llm_max_tokens",
-    "max_history_turns",
-    "ser_model",
-    "ser_device",
-    "ser_language",
-    "ser_fallback_to_heuristic",
-    "emotion_smooth_alpha",
-    "emotion_decay_half_life_seconds",
-    "emotion_max_step",
+    "sample_rate", "vad_backend", "asr_backend", "asr_model", "ser_backend", "tts_backend",
+    "llm_backend", "llm_model", "llm_ollama_base_url", "llm_ollama_chat_url",
+    "llm_lmstudio_base_url", "llm_lmstudio_chat_url", "frame_ms", "silence_ms",
+    "max_record_seconds", "tts_piper_persistent", "stream_natural_boundaries",
+    "stream_tts_warmup", "stream_asr_in_memory", "stream_asr_partials_enabled",
+    "stream_llm_reuse_connections", "asr_cpu_threads", "asr_beam_size", "asr_device",
+    "asr_compute_type", "asr_language", "asr_vad_filter", "asr_min_silence_ms",
+    "asr_condition_on_previous_text", "tts_voice", "tts_piper_model", "tts_piper_exe",
+    "tts_piper_config", "tts_piper_use_json_input", "tts_piper_timeout_seconds",
+    "tts_piper_extra_args", "tts_piper_espeak_data", "stream_sentence_max_wait_seconds",
+    "stream_audio_queue_size", "stream_tts_queue_size", "stream_sentence_min_chars",
+    "stream_sentence_max_chars", "stream_asr_partial_interval_seconds",
+    "stream_barge_in_enabled", "min_speech_ms", "pre_roll_ms", "vad_calibration_ms",
+    "vad_threshold", "vad_noise_multiplier", "vad_release_ratio", "llm_temperature",
+    "llm_context_tokens", "llm_timeout_seconds", "llm_fallback_to_mock", "llm_max_tokens",
+    "max_history_turns", "ser_model", "ser_device", "ser_language", "ser_fallback_to_heuristic",
+    "emotion_smooth_alpha", "emotion_decay_half_life_seconds", "emotion_max_step",
 )
 
 # Export a transport-neutral name without exposing the HTTP endpoint.
 CONFIG_ATTRIBUTES = {"stream_llm_reuse_connections": "stream_llm_reuse_http"}
 
-_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,95}(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$")
-_SAFE_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_UUID_LIKE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-_HEX_ID = re.compile(r"^[0-9a-fA-F]{8,64}$")
+_SAFE_LABEL = _SAFE_TOKEN
 
 
 class BaselineError(ValueError):
@@ -190,47 +134,16 @@ def _require_count(value: Any, where: str) -> int:
     return value
 
 
-# --------------------------------------------------------------------------- #
-# source of truth for metric names: srtp_voice.streaming.TurnTiming.snapshot
-# --------------------------------------------------------------------------- #
-_STREAMING_MODULE = "srtp_voice.streaming"
-_TURN_TIMING_CLASS = "TurnTiming"
-
-
 def known_metric_names() -> frozenset[str]:
-    """Metric names recorded by ``TurnTiming.snapshot``.
-
-    The names are read from the source of the snapshot method (without calling
-    any private helper), so the set stays in sync with ``srtp_voice.streaming``
-    while never echoing foreign text.
-    """
-
-    module = importlib.import_module(_STREAMING_MODULE)
-    turn_timing = getattr(module, _TURN_TIMING_CLASS)
-    try:
-        source = inspect.getsource(turn_timing.snapshot)
-    except (OSError, TypeError):
-        return frozenset()
-    return frozenset(re.findall(r'add\(\s*"([a-z0-9_]+)"', source))
+    return frozenset(name for name, _, _ in _LATENCY_INTERVALS)
 
 
 def known_mark_names() -> frozenset[str]:
-    try:
-        module = importlib.import_module(_STREAMING_MODULE)
-    except Exception:  # noqa: BLE001 - unknown marks are simply ignored
-        return frozenset()
-    mapping = getattr(module, "_TIMING_MARKS", None)
-    if not isinstance(mapping, Mapping):
-        return frozenset()
-    return frozenset(str(value) for value in mapping.values())
+    return frozenset(_TIMING_MARKS.values())
 
 
 def _safe_turn_id(turn_id: Any, index: int) -> tuple[str, bool]:
-    if not isinstance(turn_id, str) or not turn_id:
-        return f"turn-{index + 1}", True
-    if _UUID_LIKE.match(turn_id) or _HEX_ID.match(turn_id):
-        return turn_id, False
-    if _SAFE_TOKEN.match(turn_id):
+    if isinstance(turn_id, str) and _SAFE_TOKEN.fullmatch(turn_id):
         return turn_id, False
     return f"turn-{index + 1}", True
 
@@ -244,47 +157,23 @@ def _sanitize_turn(
     if not isinstance(turn, Mapping):
         raise BaselineError(f"turns[{index}] must be an object")
     turn_id, renamed = _safe_turn_id(turn.get("turn_id"), index)
-    ignored_marks = 0
-    marks: dict[str, float] = {}
-    raw_marks = turn.get("marks")
-    if raw_marks is not None:
-        if not isinstance(raw_marks, Mapping):
-            raise BaselineError(f"turns[{index}].marks must be an object")
-        for key, value in raw_marks.items():
-            if key not in mark_names:
-                ignored_marks += 1
-                continue
-            marks[key] = _require_non_negative(value, f"turns[{index}].marks.{key}")
-    ignored_latencies = 0
-    latencies: dict[str, float] = {}
-    raw_latencies = turn.get("latencies_ms")
-    if raw_latencies is not None:
-        if not isinstance(raw_latencies, Mapping):
-            raise BaselineError(f"turns[{index}].latencies_ms must be an object")
-        for key, value in raw_latencies.items():
-            if key not in metric_names:
-                ignored_latencies += 1
-                continue
-            latencies[key] = _require_non_negative(
-                value, f"turns[{index}].latencies_ms.{key}"
-            )
-    cleaned_turn: dict[str, Any] = {
-        "turn_id": turn_id,
-        "marks": marks,
-        "latencies_ms": latencies,
-    }
-    raw_diagnostics = turn.get("backend_diagnostics")
-    if raw_diagnostics is not None:
-        # Same whitelist as the runtime: only the seven numeric server fields
-        # survive, so no model name, url, prompt or reply text can be exported.
-        safe_diagnostics = sanitize_llm_diagnostics(raw_diagnostics)
-        if safe_diagnostics:
-            cleaned_turn["backend_diagnostics"] = safe_diagnostics
-    return (
-        cleaned_turn,
-        ignored_marks + ignored_latencies,
-        int(renamed),
-    )
+    cleaned_turn: dict[str, Any] = {"turn_id": turn_id}
+    ignored = 0
+    for field, allowed in (("marks", mark_names), ("latencies_ms", metric_names)):
+        raw = turn.get(field)
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, Mapping):
+            raise BaselineError(f"turns[{index}].{field} must be an object")
+        cleaned_turn[field] = {
+            key: _require_non_negative(value, f"turns[{index}].{field}.{key}")
+            for key, value in raw.items() if key in allowed
+        }
+        ignored += len(raw) - len(cleaned_turn[field])
+    diagnostics = sanitize_llm_diagnostics(turn.get("backend_diagnostics"))
+    if diagnostics:
+        cleaned_turn["backend_diagnostics"] = diagnostics
+    return cleaned_turn, ignored, int(renamed)
 
 
 def _sanitize_summary(
@@ -303,12 +192,9 @@ def _sanitize_summary(
             raise BaselineError("summary entries must map metric names to objects")
         entry: dict[str, float] = {}
         for key in SUMMARY_STATS:
-            if key not in stats:
-                continue
-            if key == "count":
-                entry[key] = _require_count(stats[key], f"summary.{metric}.count")
-            else:
-                entry[key] = _require_non_negative(stats[key], f"summary.{metric}.{key}")
+            if key in stats:
+                validate = _require_count if key == "count" else _require_non_negative
+                entry[key] = validate(stats[key], f"summary.{metric}.{key}")
         for lower, upper in (("min", "p50"), ("p50", "p95"), ("p95", "max")):
             if lower in entry and upper in entry and entry[lower] > entry[upper]:
                 raise BaselineError(f"summary.{metric} {lower} exceeds {upper}")
@@ -350,7 +236,7 @@ def _project_relative_identifier(value: Path) -> str:
         # resolution on every platform.
         return "<redacted>"
     if not text or text.startswith("//") or (
-        os.name != "nt" and ("\\" in raw or PureWindowsPath(raw).drive)
+        os.name != "nt" and ("\\" in raw or windows.drive)
     ):
         return "<redacted>"
     # Pure lexical projection: never resolve/stat a configured path or follow a
@@ -409,41 +295,25 @@ _PATH_LIKE_SYNTAX = re.compile(r"[\\/]|^[A-Za-z]:")
 
 
 def _looks_path_like(value: str) -> bool:
-    text = value.strip()
-    if not text:
-        return False
-    if _PATH_LIKE_SYNTAX.search(text):
-        return True
-    return bool(PureWindowsPath(text).drive) or PurePosixPath(text).is_absolute()
+    return bool(_PATH_LIKE_SYNTAX.search(value.strip()))
 
 
 def _safe_config_value(value: Any, *, key: str | None = None) -> Any:
-    if key == _ASR_MODEL_KEY and isinstance(value, (str, Path)):
+    if (key == _ASR_MODEL_KEY or key in _PATH_CONFIG_KEYS) and value is not None:
+        if not isinstance(value, (str, Path)):
+            return "<redacted>"
         text = str(value)
         if _PATH_IDENTITY.fullmatch(text):
-            # Already an identity token: never hash it a second time, whether it
-            # arrives as a string or as a Path.
             return text
-        if isinstance(value, str) and not _looks_path_like(text):
-            # Plain catalogue names (small, base, large-v3, tiny.en,
-            # distil-large-v3, ...) stay readable; anything less certain is
-            # unknown.
+        # ASR accepts a short model id as well as local paths.
+        if key == _ASR_MODEL_KEY and isinstance(value, str) and not _looks_path_like(text):
             return value if _SAFE_TOKEN.fullmatch(value) else "<redacted>"
         return _project_relative_identifier(Path(text))
-    if key in _PATH_CONFIG_KEYS and value is not None:
-        if isinstance(value, str):
-            if _PATH_IDENTITY.fullmatch(value):
-                return value
-            return _project_relative_identifier(Path(value))
-        if not isinstance(value, Path):
-            return "<redacted>"
     if key in _ENDPOINT_KEYS:
         return _endpoint_identifier(value) if isinstance(value, str) else "<redacted>"
     if isinstance(value, Path):
         return _project_relative_identifier(value)
-    if isinstance(value, bool) or value is None:
-        return value
-    if isinstance(value, int):
+    if isinstance(value, int) or value is None:
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
@@ -467,19 +337,6 @@ _PYTHON_VERSION = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:(?:a|b|rc)[0-9]+)?"
 _SAFE_OS_NAMES = {"windows": "Windows", "linux": "Linux", "darwin": "Darwin"}
 # Settings that demonstrably change observed latency, kept for documentation and
 # the own gate; the authoritative declaration stays CONFIG_KEYS above.
-_LATENCY_SETTING_KEYS: tuple[str, ...] = (
-    "asr_cpu_threads",
-    "asr_beam_size",
-    "asr_device",
-    "asr_compute_type",
-    "tts_voice",
-    "stream_sentence_max_wait_seconds",
-    "min_speech_ms",
-    "vad_threshold",
-    "llm_max_tokens",
-    "max_history_turns",
-)
-# Only these keys are legitimately absent in a real recording configuration.
 _OPTIONAL_NONE_KEYS = frozenset(
     {"ser_model", "tts_piper_config", "tts_piper_extra_args", "tts_piper_espeak_data"}
 )
@@ -491,11 +348,8 @@ _RECORDING_CONTEXT_KEYS = frozenset(
 def _safe_recording_config_value(key: str, value: Any) -> Any:
     """Do not export free text supplied in a numeric or boolean setting."""
     default = getattr(AppConfig(), CONFIG_ATTRIBUTES.get(key, key), None)
-    if isinstance(default, bool):
-        if type(value) is not bool:
-            return None
-    elif isinstance(default, int):
-        if type(value) is not int:
+    if isinstance(default, int):  # exact type keeps bool and int distinct
+        if type(value) is not type(default):
             return None
     elif isinstance(default, float):
         if type(value) not in (int, float):
@@ -518,16 +372,12 @@ def _config_is_known(config_view: Mapping[str, Any]) -> bool:
     configuration cannot be treated as recorded evidence.
     """
 
-    for key, value in config_view.items():
-        if value is None:
-            if key not in _OPTIONAL_NONE_KEYS:
-                return False
-            continue
-        if value == "<redacted>":
-            return False
-        if isinstance(value, float) and not math.isfinite(value):
-            return False
-    return True
+    return all(
+        (value is not None or key in _OPTIONAL_NONE_KEYS)
+        and value != "<redacted>"
+        and (not isinstance(value, float) or math.isfinite(value))
+        for key, value in config_view.items()
+    )
 
 
 def _sanitize_recording_context(value: Any) -> dict[str, Any] | None:
@@ -544,23 +394,16 @@ def _sanitize_recording_context(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, Mapping):
         raise BaselineError("recording_context must be an object")
     config = value.get("config")
-    config_view: dict[str, Any] = {}
-    if isinstance(config, Mapping):
-        config_view = {
-            key: _safe_recording_config_value(key, config.get(key))
-            for key in CONFIG_KEYS
-            if key in config
-        }
-    complete = all(key in config_view for key in CONFIG_KEYS) and _config_is_known(
-        config_view
-    )
+    config_view = {
+        key: _safe_recording_config_value(key, config[key])
+        for key in CONFIG_KEYS if key in config
+    } if isinstance(config, Mapping) else {}
     provided = value.get("config_fingerprint")
-    fingerprint: str | None = None
-    if complete:
+    fingerprint = None
+    if len(config_view) == len(CONFIG_KEYS) and _config_is_known(config_view):
         expected = _fingerprint(config_view)
-        if provided is None or (
-            _valid_fingerprint(provided) and provided == expected
-        ):
+        # Explicit None records a failed check. Never revive it on re-export.
+        if "config_fingerprint" not in value or (_valid_fingerprint(provided) and provided == expected):
             fingerprint = expected
     cleaned: dict[str, Any] = {
         "git_head": _valid_git_head(value.get("git_head")),
@@ -628,16 +471,9 @@ def _safe_relative_location(resolved: Path, base: Path) -> str | None:
     if not parts:
         return None
     for part in parts:
-        text = str(part)
-        if not text:
+        if not part or part in {".", ".."} or "\\" in part or ":" in part:
             return None
-        if text in {".", ".."}:
-            return None
-        if "\\" in text or ":" in text:
-            return None
-        if PureWindowsPath(text).drive or PureWindowsPath(text).root:
-            return None
-        if PurePosixPath(text).is_absolute():
+        if PureWindowsPath(part).anchor or PurePosixPath(part).is_absolute():
             return None
     return PurePosixPath(*parts).as_posix()
 
@@ -694,13 +530,10 @@ def capture_context(
     """Current HEAD/config/Python/OS; about the capture, not the measurement."""
 
     base = (Path(root) if root is not None else PROJECT_ROOT).resolve()
-    if cfg is not None:
-        config = cfg
-    else:
-        try:
-            config = AppConfig.from_env()
-        except Exception as exc:
-            raise BaselineError("project configuration could not be loaded") from exc
+    try:
+        config = cfg if cfg is not None else AppConfig.from_env()
+    except Exception as exc:
+        raise BaselineError("project configuration could not be loaded") from exc
     config_view = _config_view(config)
     raw_git = read_git_head(base) if git is None else git
     if not isinstance(raw_git, Mapping):
@@ -720,7 +553,7 @@ def capture_context(
 
 
 def _validate_label(label: Any) -> str:
-    if not isinstance(label, str) or not _SAFE_LABEL.match(label):
+    if not isinstance(label, str) or not _SAFE_LABEL.fullmatch(label):
         raise BaselineError(
             "label must be 1-64 characters of letters, digits, dot, dash or underscore"
         )
@@ -839,14 +672,8 @@ def capture_baseline(
             "dropped_event_history": _require_count(
                 payload.get("dropped_event_history", 0), "dropped_event_history"
             ),
-            "cancelled": (
-                _require_json_bool(payload["cancelled"], "cancelled")
-                if "cancelled" in payload else False
-            ),
-            "failed": (
-                _require_json_bool(payload["failed"], "failed")
-                if "failed" in payload else False
-            ),
+            "cancelled": _require_json_bool(payload.get("cancelled", False), "cancelled"),
+            "failed": _require_json_bool(payload.get("failed", False), "failed"),
         },
         "per_turn": turns_out,
         "per_turn_available": per_turn,
@@ -868,13 +695,7 @@ def capture_baseline(
 # comparison
 # --------------------------------------------------------------------------- #
 def _percentile(values: Sequence[float], fraction: float) -> float:
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return ordered[0]
-    rank = (len(ordered) - 1) * fraction
-    lower = int(rank)
-    upper = min(lower + 1, len(ordered) - 1)
-    return ordered[lower] + (ordered[upper] - ordered[lower]) * (rank - lower)
+    return sample_percentile(list(values), fraction)
 
 
 def _recording_context_of(document: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -919,7 +740,8 @@ def _validate_comparison_document(document: Any, *, label: str) -> Mapping[str, 
         raise BaselineError(f"{label} schema_version is not supported")
     # Apply the same numeric/type/order rules as raw metric ingestion before
     # any float conversion can fabricate plausible deltas.
-    _, unknown_metrics = _sanitize_summary(document.get("summary"), known_metric_names())
+    allowed_metrics = known_metric_names()
+    _, unknown_metrics = _sanitize_summary(document.get("summary"), allowed_metrics)
     if unknown_metrics:
         raise BaselineError(f"{label} summary contains unknown timing fields")
     _require_bool(document.get("per_turn_available"), f"{label} per_turn_available")
@@ -928,49 +750,42 @@ def _validate_comparison_document(document: Any, *, label: str) -> Mapping[str, 
         raise BaselineError(f"{label} per_turn must be an array")
     groups: list[str] = []
     for index, turn in enumerate(turns):
-        _require_mapping(turn, f"{label} per_turn[{index}]")
+        where = f"{label} per_turn[{index}]"
+        _require_mapping(turn, where)
         if not isinstance(turn.get("turn_id"), str) or not turn["turn_id"]:
-            raise BaselineError(f"{label} per_turn[{index}].turn_id must be a string")
+            raise BaselineError(f"{where}.turn_id must be a string")
         group = turn.get("group")
-        if group not in {"first_observed", "subsequent"}:
-            raise BaselineError(f"{label} per_turn[{index}].group is missing or unknown")
+        if group not in ("first_observed", "subsequent"):
+            raise BaselineError(f"{where}.group is missing or unknown")
         expected = "first_observed" if index == 0 else "subsequent"
         if group != expected:
             raise BaselineError(
-                f"{label} per_turn[{index}].group contradicts the recorded order"
+                f"{where}.group contradicts the recorded order"
             )
         groups.append(group)
-        latency_map = _require_mapping(turn.get("latencies_ms"), f"{label} per_turn[{index}].latencies_ms")
-        allowed_metrics = known_metric_names()
+        latency_map = _require_mapping(turn.get("latencies_ms"), f"{where}.latencies_ms")
         for key, value in latency_map.items():
             if not isinstance(key, str):
-                raise BaselineError(f"{label} per_turn[{index}] latency keys must be strings")
+                raise BaselineError(f"{where} latency keys must be strings")
             if key not in allowed_metrics:
                 raise BaselineError(
-                    f"{label} per_turn[{index}] contains an unknown timing field"
+                    f"{where} contains an unknown timing field"
                 )
-            _require_non_negative(value, f"{label} per_turn[{index}] latency value")
+            _require_non_negative(value, f"{where} latency value")
 
     available = bool(document.get("per_turn_available"))
     if available and not groups:
         raise BaselineError(f"{label} claims per-turn evidence but carries no valid record")
-    if available and not any(
-        isinstance(turn.get("latencies_ms"), Mapping) and turn["latencies_ms"] for turn in turns
-    ):
+    if available and not any(turn["latencies_ms"] for turn in turns):
         raise BaselineError(f"{label} claims per-turn evidence with empty latency records")
     declared_groups = document.get("per_turn_groups")
     if declared_groups is not None and groups:
         declared = _require_mapping(declared_groups, f"{label} per_turn_groups")
         for name in ("first_observed", "subsequent"):
             if name in declared:
-                expected_count = groups.count(name)
-                _require_count(declared[name], f"{label} per_turn_groups.{name}")
-                if int(declared[name]) != expected_count:
-                    raise BaselineError(
-                        f"{label} per_turn_groups.{name} contradicts the per-turn records"
-                    )
-    elif declared_groups is not None and available:
-        raise BaselineError(f"{label} per_turn_groups is present without per-turn records")
+                count = _require_count(declared[name], f"{label} per_turn_groups.{name}")
+                if count != groups.count(name):
+                    raise BaselineError(f"{label} per_turn_groups.{name} contradicts the per-turn records")
 
     counters = document.get("counters")
     if counters is not None:
@@ -993,6 +808,14 @@ def _validate_comparison_document(document: Any, *, label: str) -> Mapping[str, 
     return document
 
 
+def _group_values(turns):
+    values: dict[str, list[float]] = {}
+    for turn in turns:
+        for key, value in turn["latencies_ms"].items():
+            values.setdefault(key, []).append(float(value))
+    return values
+
+
 def compare_baselines(
     current: Mapping[str, Any],
     previous: Mapping[str, Any],
@@ -1012,11 +835,9 @@ def compare_baselines(
         raise BaselineError("comparison input shape is unsupported") from exc
 
     reasons: list[str] = []
-    if int(current.get("schema_version", 0)) != int(previous.get("schema_version", 0)):
-        reasons.append("schema version differs")
     if current.get("measurement") != previous.get("measurement"):
         reasons.append("measurement differs")
-    if current.get("measurement") == "unknown":
+    if current.get("measurement") in (None, "unknown"):
         reasons.append("measurement is unknown")
     # Provenance comes from the real recording context only: an imported or
     # capture-time config fingerprint must never veto a comparable recording.
@@ -1066,14 +887,8 @@ def compare_baselines(
         if not current_group or not previous_group:
             group_reasons.append("no shared per-turn records in group " + group)
             continue
-        now_values: dict[str, list[float]] = {}
-        before_values: dict[str, list[float]] = {}
-        for turn in current_group:
-            for key, value in (turn.get("latencies_ms") or {}).items():
-                now_values.setdefault(key, []).append(float(value))
-        for turn in previous_group:
-            for key, value in (turn.get("latencies_ms") or {}).items():
-                before_values.setdefault(key, []).append(float(value))
+        now_values = _group_values(current_group)
+        before_values = _group_values(previous_group)
         shared_metrics = sorted(set(now_values) & set(before_values))
         if not shared_metrics:
             group_reasons.append("no shared timing metric in group " + group)
@@ -1099,14 +914,11 @@ def compare_baselines(
         per_turn["reasons"] = group_reasons or ["no shared per-turn evidence"]
 
     comparable = summary_comparable or group_overlap
-    incomparable_reasons: list[str] = []
-    if not summary_comparable:
-        incomparable_reasons.append("no shared timing metric in summary")
-    if not group_overlap:
-        incomparable_reasons.append("no shared timing metric in per-turn groups")
     return {
         "comparable": comparable,
-        "reasons": [] if comparable else incomparable_reasons,
+        "reasons": [] if comparable else [
+            "no shared timing metric in summary", "no shared timing metric in per-turn groups",
+        ],
         "metrics": metrics,
         "per_turn": per_turn,
     }
@@ -1126,10 +938,10 @@ def _resolve_under(
     candidate = Path(value)
     if candidate.is_absolute() and not allow_absolute:
         raise BaselineError("absolute paths are not allowed for this argument")
-    resolved = candidate.resolve() if candidate.is_absolute() else (base / candidate).resolve()
-    if resolved != base and base not in resolved.parents:
-        raise BaselineError("path escapes the project root")
-    return resolved
+    try:
+        return resolve_project_path(candidate, root=base)
+    except PathEscapeError as exc:
+        raise BaselineError("path escapes the project root") from exc
 
 
 def resolve_output_path(
@@ -1143,7 +955,7 @@ def resolve_output_path(
     base = (Path(root) if root is not None else PROJECT_ROOT).resolve()
     outputs = (Path(outputs_dir) if outputs_dir is not None else base / "outputs").resolve()
     candidate = _resolve_under(base, requested, allow_absolute=True)
-    if candidate != outputs and outputs not in candidate.parents:
+    if outputs not in candidate.parents:
         raise BaselineError("baseline output must be written under outputs/")
     if candidate.exists():
         stem, suffix = candidate.stem, candidate.suffix or ".json"
@@ -1176,60 +988,35 @@ def write_baseline(document: Mapping[str, Any], path: Path) -> None:
 def load_recording_metadata(path: Path) -> dict[str, Any]:
     """Load run provenance from a snapshot or a small metadata JSON."""
 
-    payload = _read_json(path)
-    if not isinstance(payload, Mapping):
-        raise BaselineError("recording metadata must be a JSON object")
-    git = payload.get("git")
-    git_head = payload.get("git_head")
-    if git_head is None and isinstance(git, Mapping):
-        git_head = git.get("head")
+    payload = _require_mapping(_read_json(path), "recording metadata")
+    nested = payload.get("capture_context")
+    capture = nested if isinstance(nested, Mapping) else {}
+    head = payload.get("git_head")
+    for source in (payload, capture):
+        git = source.get("git")
+        if head is None and isinstance(git, Mapping):
+            head = git.get("head")
+
     config = payload.get("config")
-    if not isinstance(config, Mapping):
-        config = {}
-    config_view = {key: _safe_recording_config_value(key, config.get(key)) for key in CONFIG_KEYS if key in config}
-    provided_fingerprint = payload.get("config_fingerprint")
-    candidate = payload.get("capture_context")
-    if isinstance(candidate, Mapping):
-        git = candidate.get("git")
-        if git_head is None and isinstance(git, Mapping):
-            git_head = git.get("head")
-        if not config_view and isinstance(candidate.get("config"), Mapping):
-            config_view = {
-                key: _safe_recording_config_value(key, candidate["config"].get(key))
-                for key in CONFIG_KEYS
-                if key in candidate["config"]
-            }
-        if not isinstance(provided_fingerprint, str) or not provided_fingerprint:
-            value = candidate.get("config_fingerprint")
-            if isinstance(value, str) and value:
-                provided_fingerprint = value
-    python = payload.get("python")
-    os_name = payload.get("os")
-    if isinstance(candidate, Mapping):
-        python = python or candidate.get("python")
-        os_name = os_name or candidate.get("os")
+    if not isinstance(config, Mapping) or not any(key in config for key in CONFIG_KEYS):
+        config = capture.get("config")
+    provided = payload.get("config_fingerprint")
+    fallback = capture.get("config_fingerprint")
+    if not isinstance(provided, str) or not provided:
+        if isinstance(fallback, str) and fallback:
+            provided = fallback
 
-    # A fingerprint is only meaningful for a complete configuration whose values
-    # are actually known, and it is recomputed locally: an opaque string cannot
-    # bypass the completeness check, a key that is present but unknown blocks
-    # the fingerprint, and a mismatching value is reported as unknown.
-    fingerprint: str | None = None
-    if all(key in config_view for key in CONFIG_KEYS) and _config_is_known(config_view):
-        expected = _fingerprint(config_view)
-        if provided_fingerprint is None:
-            fingerprint = expected
-        elif _valid_fingerprint(provided_fingerprint) and provided_fingerprint == expected:
-            fingerprint = expected
-
-    context: dict[str, Any] = {
-        "git_head": _valid_git_head(git_head),
-        "config_fingerprint": fingerprint,
-        "config": config_view,
-        "python": _valid_python_version(python),
-        "os": _valid_os_name(os_name),
-        "label": _safe_config_value(payload.get("label")) if isinstance(payload.get("label"), str) else None,
+    # Only a complete, known configuration can substantiate the supplied digest.
+    metadata = {
+        "git_head": head, "config": config,
+        "python": payload.get("python") or capture.get("python"),
+        "os": payload.get("os") or capture.get("os"),
+        "label": payload.get("label"),
     }
-    if not context["config"] and not context["config_fingerprint"]:
+    if provided is not None or "config_fingerprint" in payload or "config_fingerprint" in capture:
+        metadata["config_fingerprint"] = provided
+    context = _sanitize_recording_context(metadata)
+    if not context or not context["config"]:
         raise BaselineError("recording metadata is missing config information")
     return context
 

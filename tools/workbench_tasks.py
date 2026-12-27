@@ -17,7 +17,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -25,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Mapping, Sequence
 
-from .workbench import PROJECT_ROOT, is_within_project, resolve_project_path
+from .workbench import PROJECT_ROOT, SAFE_ID as _ID_PATTERN, write_json_atomic as _write_json_atomic
 from . import workbench_validate
 
 TASKS_RELATIVE = Path("outputs") / "workbench" / "tasks"
@@ -33,12 +32,6 @@ ALLOWED_SUBCOMMANDS: tuple[str, ...] = ("doctor", "validate", "baseline", "snaps
 TASK_MODULE = "tools.workbench"
 STATE_TERMINAL_OK = {"completed"}
 STATE_TERMINAL_BAD = {"failed", "interrupted"}
-_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_SAFE_STATUS = {
-    "running": "running",
-    "dead": "dead",
-    "unknown": "unknown",
-}
 
 
 class TaskError(ValueError):
@@ -74,8 +67,6 @@ class RunResult:
 def validate_task_id(task_id: str, *, root: Path | None = None) -> str:
     if not isinstance(task_id, str) or not _ID_PATTERN.fullmatch(task_id):
         raise TaskError("task id must be 1-64 characters of letters, digits, dot, dash or underscore")
-    if task_id in {".", ".."}:
-        raise TaskError("task id must be a plain basename")
     return task_id
 
 
@@ -115,7 +106,7 @@ _SUBCOMMAND_FLAGS: dict[str, tuple[str, ...]] = {
 _DENIED_ARG_TOKENS = ("http://", "https://")
 
 
-def _check_project_path(token: str, base: Path) -> None:
+def _check_project_path(token: str, base: Path) -> Path:
     candidate = Path(token)
     windows = PureWindowsPath(token)
     if candidate.is_absolute() or windows.drive or windows.root or any(
@@ -125,6 +116,7 @@ def _check_project_path(token: str, base: Path) -> None:
     resolved = (base / candidate).resolve()
     if resolved != base and base not in resolved.parents:
         raise TaskError("task command path escapes the project root")
+    return resolved
 
 
 def validate_subcommand_arguments(
@@ -173,8 +165,7 @@ def validate_subcommand_arguments(
                 if not _ID_PATTERN.fullmatch(value):
                     raise TaskError("label must be a plain safe identifier")
             else:
-                _check_project_path(value, base)
-                resolved = (base / value).resolve()
+                resolved = _check_project_path(value, base)
                 if resolved.suffix != ".json":
                     raise TaskError("evidence and output paths must be JSON files")
                 if token == "--output" and base / "outputs" not in resolved.parents:
@@ -182,8 +173,7 @@ def validate_subcommand_arguments(
                 normalized[index + 1] = resolved.relative_to(base).as_posix()
             index += 2
             continue
-        _check_project_path(token, base)
-        normalized[index] = (base / token).resolve().relative_to(base).as_posix()
+        normalized[index] = _check_project_path(token, base).relative_to(base).as_posix()
         index += 1
     # Reuse the actual CLI grammar, suppressing argparse's raw-value echo.
     from .workbench import build_parser
@@ -217,10 +207,9 @@ def prepare_task_command(
         raise TaskError("a task command is required")
     tokens = [str(token) for token in argv]
     interpreter = python or sys.executable
-    if Path(tokens[0]).name.lower().startswith("python"):
-        tokens[0] = interpreter
-    else:
+    if not Path(tokens[0]).name.lower().startswith("python"):
         raise TaskError("task commands must start with the python interpreter")
+    tokens[0] = interpreter
     if len(tokens) < 2:
         raise TaskError("task commands must use python -m <module>")
     # No interpreter option (for example -c, -W, -X, --) may precede -m.
@@ -252,9 +241,7 @@ def process_status(pid: Any) -> str:
         os.kill(pid, 0)
     except ProcessLookupError:
         return "dead"
-    except PermissionError:
-        return "unknown"
-    except OSError:
+    except (OSError, OverflowError):
         return "unknown"
     return "running"
 
@@ -288,21 +275,11 @@ def _windows_process_status(pid: int) -> str:
 # --------------------------------------------------------------------------- #
 # persistence
 # --------------------------------------------------------------------------- #
-def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + f".tmp-{os.getpid()}")
-    temporary.write_text(
-        json.dumps(dict(payload), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
-
-
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
 
 
@@ -332,12 +309,8 @@ def load_state(task_id: str, *, root: Path | None = None) -> dict[str, Any]:
 
 
 def task_status(task_id: str, *, root: Path | None = None) -> dict[str, Any]:
-    layout = task_layout(task_id, root=root)
-    state = _read_json(layout.state)
-    if state is None:
-        raise TaskError("task state is missing or unreadable")
-    probe = probe_state(state)
-    state["process_probe"] = probe
+    state = load_state(task_id, root=root)
+    state["process_probe"] = probe_state(state)
     return state
 
 
@@ -370,44 +343,52 @@ def run_task(
         raise TaskError("task id already exists; choose a new id instead of overwriting history")
     execution, displayed = prepare_task_command(command, root=layout.root)
 
-    existing = _read_json(layout.state)
-    attempt = int(existing.get("attempt", 0)) + 1 if existing else 1
-    acquire_lock(layout, attempt)
-    # Check again while holding the lock: a competing attempt may have
-    # completed between our first check and acquiring it.
-    if layout.manifest.exists() or layout.state.exists():
-        release_lock(layout)
-        raise TaskError("task id already exists; history was not overwritten")
+    return _run_attempt(layout, task_id, execution, displayed, popen)
 
-    started_at = time.time()
-    manifest = {
-        "task_id": task_id,
-        "created_at": started_at,
-        "cwd": ".",
-        "command": displayed,
-        "allowed": list(ALLOWED_SUBCOMMANDS),
-    }
-    state: dict[str, Any] = {
-        "task_id": task_id,
-        "status": "running",
-        "attempt": attempt,
-        "wrapper_pid": os.getpid(),
-        "child_pid": None,
-        "child_state": "not_started",
-        "exit_code": None,
-        "started_at": started_at,
-        "finished_at": None,
-        "command": displayed,
-        "cwd": ".",
-        "history": list(existing.get("history", [])) if existing else [],
-    }
+
+def _run_attempt(layout, task_id, execution, displayed, popen, previous=None):
+    """Recheck the state under the lock, then run exactly one child."""
+    attempt = 1 if previous is None else int(previous.get("attempt", 0)) + 1
+    acquire_lock(layout, attempt)
     try:
-        _write_json_atomic(layout.manifest, manifest)
-        _write_json_atomic(layout.state, state)
-        log_path = _attempt_log_path(layout, attempt)
-    except OSError as exc:
+        if previous is None:
+            if layout.manifest.exists() or layout.state.exists():
+                raise TaskError("task id already exists; history was not overwritten")
+        elif _read_json(layout.state) != previous:
+            raise TaskError("task state changed; refusing to replay a stale attempt")
+        started_at = time.time()
+        if previous is None:
+            manifest = {
+                "task_id": task_id, "created_at": started_at, "cwd": ".",
+                "command": displayed, "allowed": list(ALLOWED_SUBCOMMANDS),
+            }
+            state = {"task_id": task_id, "cwd": ".", "history": []}
+        else:
+            manifest = _read_json(layout.manifest) or {}
+            state = dict(previous, spawn_failed=False)
+        state.update(
+            status="running", attempt=attempt, wrapper_pid=os.getpid(), child_pid=None,
+            child_state="not_started", exit_code=None, started_at=started_at,
+            finished_at=None, command=displayed,
+        )
+        try:
+            if previous is None:
+                _write_json_atomic(layout.manifest, manifest)
+            _write_json_atomic(layout.state, state)
+            log_path = _attempt_log_path(layout, attempt)
+        except OSError as exc:
+            raise TaskError("task storage is unavailable") from exc
+        _execute_child(layout, state, execution, log_path, popen, initial=previous is None)
+        return RunResult(
+            task_id, attempt, state["status"], state["exit_code"], state["wrapper_pid"],
+            state["child_pid"], log_path, manifest, state,
+        )
+    finally:
         release_lock(layout)
-        raise TaskError("task storage is unavailable") from exc
+
+
+def _execute_child(layout, state, execution, log_path, popen, *, initial):
+    displayed = state["command"]
     spawn = popen or subprocess.Popen
     exit_code: int | None = None
     status = "failed"
@@ -441,28 +422,12 @@ def run_task(
         with open(log_path, "ab") as log:
             log.write(f"process start failed: {type(exc).__name__}\n".encode("utf-8"))
     finally:
-        state["status"] = status
-        state["exit_code"] = exit_code
-        state["finished_at"] = time.time()
-        state["history"] = list(state.get("history", [])) + [
-            {"attempt": attempt, "status": status, "exit_code": exit_code, "started_at": started_at}
-        ]
-        try:
-            _write_json_atomic(layout.state, state)
-        finally:
-            release_lock(layout)
-
-    return RunResult(
-        task_id=task_id,
-        attempt=attempt,
-        status=status,
-        exit_code=exit_code,
-        wrapper_pid=state.get("wrapper_pid"),
-        child_pid=state.get("child_pid"),
-        log_path=log_path,
-        manifest=manifest,
-        state=state,
-    )
+        state.update(status=status, exit_code=exit_code, finished_at=time.time())
+        record = {"attempt": state["attempt"], "status": status, "exit_code": exit_code}
+        if initial:
+            record["started_at"] = state["started_at"]
+        state["history"] = [*state.get("history", []), record]
+        _write_json_atomic(layout.state, state)
 
 
 def _stop_own_child(child: Any) -> tuple[str, int | None]:
@@ -516,89 +481,14 @@ def resume_task(
         raise TaskError("task is recorded as running; confirm it is stopped before resuming")
     if status == "unknown" or (probe["child"] == "unknown" and not no_child):
         raise TaskError("task liveness is unknown; refusing to resume without proof the old process ended")
-    if status not in STATE_TERMINAL_BAD and status != "failed":
+    if status not in STATE_TERMINAL_BAD:
         raise TaskError("task state is not resumable")
 
     execution = list(command) if command else list(state.get("command", []))
     if not execution:
         raise TaskError("no command recorded for this task")
-    execution, _displayed = prepare_task_command(execution, root=layout.root)
-
-    attempt = int(state.get("attempt", 0)) + 1
-    acquire_lock(layout, attempt)
-    if _read_json(layout.state) != state:
-        release_lock(layout)
-        raise TaskError("task state changed; refusing to replay a stale attempt")
-    state["status"] = "running"
-    state["attempt"] = attempt
-    state["wrapper_pid"] = os.getpid()
-    state["child_pid"] = None
-    state["child_state"] = "not_started"
-    state["spawn_failed"] = False
-    state["command"] = _displayed
-    state["exit_code"] = None
-    state["started_at"] = time.time()
-    state["finished_at"] = None
-    try:
-        _write_json_atomic(layout.state, state)
-        log_path = _attempt_log_path(layout, attempt)
-    except OSError as exc:
-        release_lock(layout)
-        raise TaskError("task storage is unavailable") from exc
-    spawn = popen or subprocess.Popen
-    exit_code: int | None = None
-    new_status = "failed"
-    child: Any = None
-    try:
-        with open(log_path, "ab") as log:
-            log.write(f"$ {' '.join(state.get('command', execution))}\n".encode("utf-8"))
-            log.flush()
-            child = spawn(
-                execution,
-                cwd=str(layout.root),
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
-            state["child_pid"] = int(getattr(child, "pid", 0)) or None
-            state["child_state"] = "running"
-            _write_json_atomic(layout.state, state)
-            exit_code = int(child.wait())
-            state["child_state"] = "exited"
-        new_status = ("unknown" if exit_code < 0 or exit_code in {130, 143}
-                      else "completed" if exit_code == 0 else "failed")
-    except KeyboardInterrupt:
-        new_status, exit_code = _stop_own_child(child)
-        state["child_state"] = "not_started" if child is None else "unknown"
-    except OSError as exc:
-        new_status = "failed" if child is None else "unknown"
-        state["spawn_failed"] = child is None
-        with open(log_path, "ab") as log:
-            log.write(f"process start failed: {type(exc).__name__}\n".encode("utf-8"))
-    finally:
-        state["status"] = new_status
-        state["exit_code"] = exit_code
-        state["finished_at"] = time.time()
-        state["history"] = list(state.get("history", [])) + [
-            {"attempt": attempt, "status": new_status, "exit_code": exit_code}
-        ]
-        try:
-            _write_json_atomic(layout.state, state)
-        finally:
-            release_lock(layout)
-
-    return RunResult(
-        task_id=task_id,
-        attempt=attempt,
-        status=new_status,
-        exit_code=exit_code,
-        wrapper_pid=state.get("wrapper_pid"),
-        child_pid=state.get("child_pid"),
-        log_path=log_path,
-        manifest=_read_json(layout.manifest) or {},
-        state=state,
-    )
+    execution, displayed = prepare_task_command(execution, root=layout.root)
+    return _run_attempt(layout, task_id, execution, displayed, popen, previous=state)
 
 
 # --------------------------------------------------------------------------- #
@@ -636,18 +526,14 @@ def _handle_run(args: argparse.Namespace) -> int:
     except TaskError as exc:
         print(f"task error: {exc}")
         return 2
-    print(
-        json.dumps(
-            {
-                "task_id": result.task_id,
-                "attempt": result.attempt,
-                "status": result.status,
-                "exit_code": result.exit_code,
-                "log": result.log_path.relative_to(PROJECT_ROOT).as_posix(),
-            },
-            ensure_ascii=False,
-        )
-    )
+    return _print_result(result, include_log=True)
+
+
+def _print_result(result: RunResult, *, include_log: bool = False) -> int:
+    payload = {key: getattr(result, key) for key in ("task_id", "attempt", "status", "exit_code")}
+    if include_log:
+        payload["log"] = result.log_path.relative_to(PROJECT_ROOT).as_posix()
+    print(json.dumps(payload, ensure_ascii=False))
     return 0 if result.status == "completed" else 1
 
 
@@ -672,15 +558,4 @@ def _handle_resume(args: argparse.Namespace) -> int:
     except TaskError as exc:
         print(f"task error: {exc}")
         return 2
-    print(
-        json.dumps(
-            {
-                "task_id": result.task_id,
-                "attempt": result.attempt,
-                "status": result.status,
-                "exit_code": result.exit_code,
-            },
-            ensure_ascii=False,
-        )
-    )
-    return 0 if result.status == "completed" else 1
+    return _print_result(result)

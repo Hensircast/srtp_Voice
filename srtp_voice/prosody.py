@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-import array
 import math
-import sys
 import wave
+from operator import mul
 from pathlib import Path
 from statistics import fmean, pstdev
 from typing import Sequence
 
+from .audio_io import pcm16_mono, read_wav_frames
 from .types import ProsodyFeatures
+from .vad import PCM16_SCALE, pcm16_rms
 
 
 class ProsodyUnavailableError(ValueError):
@@ -19,7 +20,6 @@ class UnsupportedProsodyFormatError(ProsodyUnavailableError):
     """The WAV is valid but its sample format is unsupported for prosody."""
 
 
-PCM16_SCALE = 32768.0
 ENERGY_FRAME_MS = 25
 F0_FRAME_MS = 50
 MIN_F0_HZ = 70.0
@@ -40,10 +40,7 @@ def _clamp(value: float, minimum: float, maximum: float) -> float:
 
 
 def _rms(samples: Sequence[int]) -> float:
-    if not samples:
-        return 0.0
-    value = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
-    return _clamp(value / PCM16_SCALE, 0.0, 1.0)
+    return _clamp(pcm16_rms(samples), 0.0, 1.0)
 
 
 def _read_pcm16_mono(path: Path) -> tuple[int, list[int]]:
@@ -52,27 +49,13 @@ def _read_pcm16_mono(path: Path) -> tuple[int, list[int]]:
         raise FileNotFoundError(f"prosody WAV file not found: {audio_path}")
 
     try:
-        with wave.open(str(audio_path), "rb") as wav_file:
-            channels = wav_file.getnchannels()
-            sample_width = wav_file.getsampwidth()
-            sample_rate = wav_file.getframerate()
-            compression = wav_file.getcomptype()
-            frame_count = wav_file.getnframes()
-            raw = wav_file.readframes(frame_count)
-    except wave.Error as exc:
-        error_type = (
-            UnsupportedProsodyFormatError
-            if "unknown format" in str(exc).lower()
-            else ProsodyUnavailableError
-        )
-        raise error_type(
-            f"prosody is unavailable for WAV file '{audio_path}': {exc}"
-        ) from exc
-    except EOFError as exc:
-        raise ProsodyUnavailableError(
-            f"prosody is unavailable for WAV file '{audio_path}': {exc}"
-        ) from exc
+        params, raw = read_wav_frames(audio_path)
+    except (wave.Error, EOFError) as exc:
+        unsupported = isinstance(exc, wave.Error) and "unknown format" in str(exc).lower()
+        error = UnsupportedProsodyFormatError if unsupported else ProsodyUnavailableError
+        raise error(f"prosody is unavailable for WAV file '{audio_path}': {exc}") from exc
 
+    channels, sample_width, sample_rate, frame_count, compression, _ = params
     if compression != "NONE":
         raise UnsupportedProsodyFormatError(
             f"compressed WAV is not supported for prosody extraction: {audio_path}"
@@ -87,26 +70,9 @@ def _read_pcm16_mono(path: Path) -> tuple[int, list[int]]:
             f"invalid WAV format for prosody extraction: {audio_path} "
             f"(channels={channels}, sample_rate={sample_rate})"
         )
-    frame_width = channels * sample_width
-    expected_bytes = frame_count * frame_width
-    if len(raw) != expected_bytes or len(raw) % frame_width != 0:
-        raise ProsodyUnavailableError(
-            f"truncated PCM data in WAV file: {audio_path}"
-        )
-
-    values = array.array("h")
-    values.frombytes(raw)
-    if sys.byteorder != "little":
-        values.byteswap()
-
-    if channels == 1:
-        return sample_rate, values.tolist()
-
-    mono: list[int] = []
-    for index in range(0, len(values), channels):
-        frame = values[index : index + channels]
-        mono.append(round(sum(frame) / channels))
-    return sample_rate, mono
+    if len(raw) != frame_count * channels * sample_width:
+        raise ProsodyUnavailableError(f"truncated PCM data in WAV file: {audio_path}")
+    return sample_rate, pcm16_mono(raw, channels, quantize=round)
 
 
 def _frame_rms_values(samples: Sequence[int], frame_samples: int) -> list[float]:
@@ -134,9 +100,11 @@ def _normalized_autocorrelation(
 ) -> float:
     left = samples[:-lag]
     right = samples[lag:]
-    numerator = sum(a * b for a, b in zip(left, right))
-    left_energy = sum(value * value for value in left)
-    right_energy = sum(value * value for value in right)
+    # Preserve the exact summation and tie-breaking of the original float
+    # correlation, including frames with several nearly identical harmonics.
+    numerator = sum(map(mul, left, right))
+    left_energy = sum(map(mul, left, left))
+    right_energy = sum(map(mul, right, right))
     denominator = math.sqrt(left_energy * right_energy)
     if denominator <= 1e-12:
         return 0.0
@@ -155,7 +123,7 @@ def _estimate_frame_f0(frame: Sequence[int], sample_rate: int) -> float | None:
 
     mean = fmean(reduced)
     centered = [float(value) - mean for value in reduced]
-    if sum(value * value for value in centered) <= 1e-9:
+    if sum(map(mul, centered, centered)) <= 1e-9:
         return None
 
     minimum_lag = max(1, int(reduced_rate / MAX_F0_HZ))
@@ -197,10 +165,10 @@ def _estimate_f0_values(
     activity_threshold: float,
 ) -> tuple[list[float], int]:
     frame_samples = max(1, round(sample_rate * F0_FRAME_MS / 1000))
-    frames = [
+    frames = (
         samples[start : start + frame_samples]
         for start in range(0, len(samples), frame_samples)
-    ]
+    )
     active_frames = [frame for frame in frames if _rms(frame) >= activity_threshold]
     selected = _evenly_limit(active_frames, MAX_F0_FRAMES)
     estimates = [

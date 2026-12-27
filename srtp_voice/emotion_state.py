@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from .types import EmotionResult
-
+from .utils import _clamp, _finite_float
 
 EMOTION_TO_VAD = {
     "neutral": (0.0, 0.0, 0.0),
@@ -31,18 +31,6 @@ NEUTRAL_VAD_NORM_THRESHOLD = 0.12
 UNKNOWN_EVIDENCE_MULTIPLIER = 0.10
 INTENSITY_WEIGHT_FLOOR = 0.25
 INTENSITY_WEIGHT_SCALE = 0.75
-
-
-def _finite_float(value: object, default: float = 0.0) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    return number if math.isfinite(number) else default
-
-
-def _clamp(value: object, minimum: float, maximum: float, default: float = 0.0) -> float:
-    return max(minimum, min(maximum, _finite_float(value, default)))
 
 
 def _is_neutral_vad(valence: float, arousal: float, dominance: float) -> bool:
@@ -119,12 +107,8 @@ class EmotionStateTracker:
         label = data.get("label", "neutral")
         if not isinstance(label, str) or label not in EMOTION_TO_VAD:
             label = "neutral"
-        raw_updated_at = data.get("updated_at")
-        updated_at = None
-        if raw_updated_at is not None:
-            parsed_timestamp = _finite_float(raw_updated_at, -1.0)
-            if parsed_timestamp >= 0.0:
-                updated_at = parsed_timestamp
+        timestamp = _finite_float(data.get("updated_at"), -1.0)
+        updated_at = timestamp if timestamp >= 0.0 else None
         return EmotionState(
             valence=_clamp(data.get("valence", 0.0), -1.0, 1.0),
             arousal=_clamp(data.get("arousal", 0.0), -1.0, 1.0),
@@ -213,37 +197,17 @@ class EmotionStateTracker:
             evidence_weight *= UNKNOWN_EVIDENCE_MULTIPLIER
 
         target = EMOTION_TO_VAD[label]
-        for field_name, target_value in zip(
-            ("valence", "arousal", "dominance"),
-            target,
-        ):
+        for field_name, target_value in zip(("valence", "arousal", "dominance"), target):
             current_value = getattr(self.state, field_name)
             desired_value = target_value * intensity
             delta = (desired_value - current_value) * evidence_weight
             limited_delta = _clamp(delta, -self.max_step, self.max_step)
-            setattr(
-                self.state,
-                field_name,
-                _clamp(current_value + limited_delta, -1.0, 1.0),
-            )
+            setattr(self.state, field_name, _clamp(current_value + limited_delta, -1.0, 1.0))
 
-        self.state.intensity = _clamp(
-            self.state.intensity
-            + (intensity - self.state.intensity) * evidence_weight,
-            0.0,
-            1.0,
-        )
-        self.state.confidence = _clamp(
-            self.state.confidence
-            + (confidence - self.state.confidence) * evidence_weight,
-            0.0,
-            1.0,
-        )
-        self.state.label = _state_label(
-            self.state.valence,
-            self.state.arousal,
-            self.state.dominance,
-        )
+        for name, value in (("intensity", intensity), ("confidence", confidence)):
+            current = getattr(self.state, name)
+            setattr(self.state, name, _clamp(current + (value - current) * evidence_weight, 0.0, 1.0))
+        self.state.label = _state_label(self.state.valence, self.state.arousal, self.state.dominance)
         self.state.updated_at = max(self.state.updated_at or current_time, current_time)
         self._save()
         return self.state
