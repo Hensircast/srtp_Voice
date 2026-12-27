@@ -619,6 +619,23 @@ def test_linux_scripts_and_systemd_unit_have_lf_endings_and_valid_structure() ->
             assert result.returncode == 0, f"bash -n failed for {script}: {result.stderr}"
 
 
+def test_linux_diagnostics_probe_paths_false_never_calls_path_exists(monkeypatch) -> None:
+    monkeypatch.setattr(diagnostics.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(diagnostics, "_collect_audio_environment", lambda: {})
+    monkeypatch.setattr(diagnostics, "_read_linux_text", lambda path: "")
+    monkeypatch.setattr(diagnostics, "_linux_groups", lambda: {"audio": False, "dialout": False, "uucp": False})
+    monkeypatch.setattr(diagnostics, "linux_serial_devices", lambda: [])
+
+    def denied(self):
+        pytest.fail("probe_paths=False must not call Path.exists on Linux")
+
+    monkeypatch.setattr(Path, "exists", denied)
+    report = diagnostics.collect_diagnostics(AppConfig(), probe_paths=False)
+    assert report["linux"]["applicable"] is True
+    assert report["linux"]["piper_executable_x_ok"] is None
+    assert all(item["probed"] is False for item in report["paths"].values())
+
+
 def test_host_platform_diagnostics_and_doctor_smoke() -> None:
     cfg = AppConfig()
     data = diagnostics.collect_diagnostics(cfg)

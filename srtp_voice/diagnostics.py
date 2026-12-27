@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import glob
 import importlib
 import os
 import platform
@@ -143,7 +144,8 @@ def _path_diagnostic(path: Path | None, *, probe: bool = True) -> dict[str, Any]
 
 def _read_linux_text(path: str) -> str:
     try:
-        return Path(path).read_text(encoding="utf-8", errors="replace")
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
     except OSError:
         return ""
 
@@ -194,7 +196,7 @@ def _linux_diagnostics(piper: Path, *, probe_paths: bool) -> dict[str, Any]:
         "sndfile": _library_found("sndfile"),
         "espeak_ng": bool(shutil.which("espeak-ng") or
                           os.path.isdir("/usr/share/espeak-ng-data") or
-                          any(Path("/usr/lib").glob("*/espeak-ng-data"))),
+                          glob.glob("/usr/lib/*/espeak-ng-data")),
     }
     return {
         "applicable": True,
