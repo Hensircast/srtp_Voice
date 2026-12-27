@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import struct
 import subprocess
 import threading
 import time
@@ -22,9 +24,11 @@ import wave
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Iterator, Sequence
 
 from .config import AppConfig, is_windows_platform
+from .streaming import AudioChunk
+from .utils import close_quietly, require_int
 
 FORBIDDEN_OUTPUT_ARGS = frozenset({
     "--output_file", "--output-file", "-f", "--output_dir", "--output-dir", "-d",
@@ -34,8 +38,8 @@ FORBIDDEN_OUTPUT_ARGS = frozenset({
 STDERR_TAIL_LINES = 40
 STDERR_LINE_MAX_CHARS = 500
 ACK_QUEUE_MAX = 8
+WAV_INITIAL_POLL_SECONDS = 0.002
 WAV_POLL_INTERVAL_SECONDS = 0.02
-WAV_STABLE_POLLS = 2
 TEARDOWN_TIMEOUT_SECONDS = 5.0
 
 
@@ -53,9 +57,40 @@ class PiperReply:
 def _normalized_path(path: Path) -> str:
     """Absolute, case-normalized path used for acknowledgement matching."""
 
-    import os
-
     return os.path.normcase(str(Path(path).resolve()))
+
+
+def _wav_stamp(path: Path) -> tuple[int, int] | None:
+    """Probe RIFF boundaries without loading sample data or assuming a 44-byte header."""
+    try:
+        with path.open("rb", buffering=0) as stream:
+            stat = os.fstat(stream.fileno())
+            size = stat.st_size
+            riff, length, form = struct.unpack("<4sI4s", stream.read(12))
+            if riff != b"RIFF" or form != b"WAVE" or length + 8 != size:
+                return None
+            block_size = 0
+            saw_data = False
+            while stream.tell() + 8 <= size:
+                name, length = struct.unpack("<4sI", stream.read(8))
+                end = stream.tell() + length
+                if end > size:
+                    return None
+                if name == b"fmt " and length >= 16:
+                    _, channels, _, _, block_size, bits = struct.unpack("<HHIIHH", stream.read(16))
+                    if block_size != channels * ((bits + 7) // 8):
+                        return None
+                elif name == b"data":
+                    if saw_data or not block_size or not length or length % block_size:
+                        return None
+                    saw_data = True
+                # Additional metadata must also be a complete RIFF chunk.
+                stream.seek(end + (length & 1))
+            if saw_data and stream.tell() == size:
+                return size, stat.st_mtime_ns
+    except (OSError, struct.error):
+        pass
+    return None
 
 
 def _validate_wav(path: Path) -> tuple[int, int] | None:
@@ -147,9 +182,110 @@ def _piper_command(cfg, json_input, command_prefix=(), *, windows, output=None):
 
 
 def _is_executable(path: Path) -> bool:
-    import os
-
     return os.access(path, os.X_OK)
+
+
+def _raw_sample_rate(cfg: AppConfig) -> int:
+    path = cfg.tts_piper_config or Path(str(cfg.tts_piper_model) + ".json")
+    if not path.is_file() and cfg.tts_piper_config is None:
+        return 22050
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    rate = data.get("audio", {}).get("sample_rate", 22050)
+    require_int(rate, "Piper audio.sample_rate", positive=True)
+    return rate
+
+
+class RawPiperStream:
+    """One sentence per process. EOF delimits raw PCM, which has no path ACK."""
+
+    def __init__(self, cfg: AppConfig, text: str, *, chunk_ms: int = 40, command_prefix=None):
+        require_int(chunk_ms, "chunk_ms", positive=True)
+        if not text.strip():
+            raise ValueError("piper TTS text must not be empty")
+        self._lock = threading.Lock()
+        self._iteration = threading.Lock()
+        self._process: subprocess.Popen | None = None
+        self._cancelled = False
+        self._timed_out = False
+        self._reader = self._read(cfg, text.strip(), chunk_ms, command_prefix)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> AudioChunk:
+        with self._iteration:
+            return next(self._reader)
+
+    def cancel(self) -> None:
+        """Interrupt a blocked read, then reap even if the consumer paused at yield."""
+        self._interrupt()
+        with self._iteration:
+            self._reader.close()
+
+    close = cancel
+
+    def _interrupt(self, *, timeout=False):
+        # The watchdog never takes the iteration lock. The reader joins it.
+        with self._lock:
+            self._cancelled = True
+            self._timed_out |= timeout
+            if self._process is not None and self._process.poll() is None:
+                self._process.kill()
+
+    def _read(self, cfg, text, chunk_ms, command_prefix) -> Iterator[AudioChunk]:
+        cmd = build_piper_command(cfg, json_input=True, command_prefix=command_prefix)
+        rate = _raw_sample_rate(cfg)
+        size = max(1, round(rate * chunk_ms / 1000)) * 2
+        request = (json.dumps({"text": text}, ensure_ascii=False) + "\n").encode()
+        timer = threading.Timer(cfg.tts_piper_timeout_seconds, self._interrupt, kwargs={"timeout": True})
+        with self._lock:
+            if self._cancelled:
+                return
+            process = self._process = subprocess.Popen(
+                [*cmd, "--output_raw"], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        try:
+            timer.start()
+            try:
+                with process.stdin:
+                    process.stdin.write(request)
+                tail = b""
+                count = 0
+                while block := process.stdout.read1(size):
+                    if self._cancelled:
+                        break
+                    block = tail + block
+                    end = len(block) & ~1
+                    tail = block[end:]
+                    if end:
+                        yield AudioChunk(pcm16=block[:end], sample_rate=rate, sequence_id=count)
+                        count += 1
+                code = process.wait()
+            except OSError:
+                if not self._cancelled:
+                    raise
+            if self._timed_out:
+                raise PiperSessionError("raw Piper synthesis timed out")
+            if self._cancelled:
+                return
+            if code:
+                raise PiperSessionError(f"raw Piper exited with code {code}")
+            if tail or not count:
+                raise PiperSessionError("raw Piper produced incomplete or empty PCM16")
+        finally:
+            timer.cancel()
+            if timer.is_alive():
+                timer.join()
+            try:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=TEARDOWN_TIMEOUT_SECONDS)
+            finally:
+                close_quietly(process.stdin)
+                close_quietly(process.stdout)
+                with self._lock:
+                    self._process = None
 
 
 class PersistentPiperSession:
@@ -434,28 +570,24 @@ class PersistentPiperSession:
     def _await_complete_wav(self, out_wav: Path, deadline: float) -> tuple[int, int]:
         """Acknowledge is not completion: wait for a stable, readable WAV."""
 
-        last_size = -1
-        stable = 0
+        previous = None
+        interval = WAV_INITIAL_POLL_SECONDS
         while True:
-            result = _validate_wav(out_wav)
-            if result is not None:
-                try:
-                    size = out_wav.stat().st_size
-                except OSError:
-                    size = -1
-                if size == last_size and size > 0:
-                    stable += 1
-                    if stable >= WAV_STABLE_POLLS:
-                        return result
-                else:
-                    stable = 0
-                last_size = size
+            stamp = _wav_stamp(out_wav)
+            if stamp is not None and stamp == previous:
+                result = _validate_wav(out_wav)
+                if result is not None and stamp == _wav_stamp(out_wav):
+                    return result
+            elif stamp is not None:
+                interval = WAV_INITIAL_POLL_SECONDS
+            previous = stamp
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise PiperSessionError(
                     "piper session produced an incomplete or unreadable WAV"
                 )
-            time.sleep(min(WAV_POLL_INTERVAL_SECONDS, remaining))
+            time.sleep(min(interval, remaining))
+            interval = min(interval * 2, WAV_POLL_INTERVAL_SECONDS)
 
     @property
     def stderr_tail(self) -> tuple[str, ...]:

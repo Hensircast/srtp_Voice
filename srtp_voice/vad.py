@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import struct
 import wave
+from operator import mul
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Sequence
@@ -10,10 +11,17 @@ from typing import List, Sequence
 PCM16_SCALE = 32768.0
 
 
+try:
+    from math import sumprod as _sumprod
+except ImportError:  # Python < 3.12
+    def _sumprod(left, right):
+        return sum(map(mul, left, right))
+
+
 def pcm16_rms(samples: Sequence[int]) -> float:
     if not samples:
         return 0.0
-    return math.sqrt(sum(s * s for s in samples) / len(samples)) / PCM16_SCALE
+    return math.sqrt(_sumprod(samples, samples) / len(samples)) / PCM16_SCALE
 
 
 def frame_rms(frame: bytes) -> float:

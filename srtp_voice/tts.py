@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from .config import AppConfig, is_windows_platform
-from .piper_session import FORBIDDEN_OUTPUT_ARGS, PiperSessionFactory, _piper_command
+from .piper_session import FORBIDDEN_OUTPUT_ARGS, PiperSessionFactory, RawPiperStream, _piper_command
 
 # Fixed public warmup sentence: it is never counted as an answer, never played
 # and never stored in memory or the turn pipeline.
@@ -47,11 +47,12 @@ class TTSAdapter:
     def for_streaming(self) -> "TTSAdapter":
         """Return an independent streaming adapter; self stays one-shot.
 
-        The caller's adapter keeps the synchronous CLI behaviour and keeps
-        advertising ``supports_streaming() is False`` (the raw streaming API is
-        still unimplemented). Only the separate adapter owns the lazy session.
+        Raw stdout is opt-in and owns a separate process per sentence.
+        Plain synthesize() on the calling adapter always keeps the one-shot path.
         """
 
+        if self.supports_streaming():
+            return TTSAdapter(replace(self.cfg, tts_piper_persistent=False))
         if self.cfg.tts_backend != "piper" or not bool(
             getattr(self.cfg, "tts_piper_persistent", False)
         ):
@@ -104,9 +105,16 @@ class TTSAdapter:
         return self._streaming_session is not None
 
     def supports_streaming(self) -> bool:
-        return False
+        return self.cfg.tts_backend == "piper" and self.cfg.tts_piper_raw_stream
+
+    def synthesize_raw_stream(self, text: str, *, chunk_ms: int = 40) -> RawPiperStream:
+        if not self.supports_streaming():
+            raise NotImplementedError("raw Piper streaming is disabled")
+        return RawPiperStream(self.cfg, text, chunk_ms=chunk_ms)
 
     def synthesize_stream(self, text: str):
+        if self.supports_streaming():
+            return self.synthesize_raw_stream(text)
         raise NotImplementedError(f"TTS backend '{self.cfg.tts_backend}' does not support streaming TTS yet.")
 
     def _mock_tts(self, text: str, out_wav: Path) -> None:

@@ -24,7 +24,7 @@ from srtp_voice.state_machine import DialogueStage, DialogueStateMachine
 from srtp_voice.streaming import StreamEvent, StreamEventType
 from srtp_voice.streaming_runtime import (
     StreamingResponseRuntime,
-    capture_streaming_microphone,
+    capture_with_ser,
 )
 from srtp_voice.tts import TTSAdapter
 from srtp_voice.types import PipelineState
@@ -78,9 +78,9 @@ def _print_emotion(name, state):
     )
 
 
-def _analyze_emotion(ser, smoother, turn_audio, *, streaming):
+def _analyze_emotion(ser, smoother, turn_audio, *, streaming, prediction=None):
     print("[3/9] SER + 韵律情绪融合")
-    emotion = ser.predict(turn_audio)
+    emotion = ser.predict(turn_audio) if prediction is None else prediction.result()
     prefix = "" if streaming else "instant/"
     print(
         f"      {prefix}fused_emotion={emotion.label}, intensity={emotion.intensity:.2f}, "
@@ -248,13 +248,15 @@ def run_one_streaming_turn(
     handle = runtime.begin_turn()
     turn_audio = user_audio
     captured_streaming_asr = False
+    prediction = None
     try:
         if args.mode in {"mic", "vad"} and not args.text:
             if asr is None:
                 raise RuntimeError("streaming microphone mode requires ASRAdapter")
             print(f"[1/9] V1.8 流式麦克风 + VAD -> {turn_audio}")
             fsm.set(DialogueStage.LISTENING)
-            user_text = capture_streaming_microphone(cfg, asr, runtime, handle, turn_audio).strip()
+            user_text, prediction = capture_with_ser(cfg, asr, runtime, handle, turn_audio, ser)
+            user_text = user_text.strip()
             captured_streaming_asr = True
         elif args.mode == "file":
             turn_audio = _file_input(args, fsm)
@@ -285,7 +287,9 @@ def run_one_streaming_turn(
 
         print("[2/9] 进入 Thinking：SER / streaming LLM")
         fsm.set(DialogueStage.THINKING)
-        emotion, smoothed = _analyze_emotion(ser, smoother, turn_audio, streaming=True)
+        emotion, smoothed = _analyze_emotion(
+            ser, smoother, turn_audio, streaming=True, prediction=prediction
+        )
 
         print("[5/9] 读取 final-only 短期记忆")
         history = memory.load()
@@ -328,7 +332,7 @@ def run_one_streaming_turn(
     except Exception as exc:
         if runtime.controller.is_active(handle.turn_id):
             runtime.controller.fail_turn(handle.turn_id, exc)
-        else:
+        elif not handle.cancelled.is_set():
             runtime.cancel_current(reason="turn_failed")
         _return_idle(fsm, state_file)
         snapshot = runtime.controller.last_turn_snapshot
@@ -372,7 +376,16 @@ def _initialize_streaming_runtime(
 def _maybe_warmup_streaming(cfg: AppConfig, runtime: object) -> None:
     """Run optional warmup before listening; failure is reported but nonfatal."""
 
-    if runtime is None or not cfg.stream_tts_warmup:
+    if runtime is None:
+        return
+    if cfg.stream_llm_warmup and cfg.llm_backend.lower() == "ollama":
+        try:
+            warmed = runtime.warmup_llm()
+        except Exception as exc:
+            print(f"      [WARMUP] 跳过 Ollama 预热：{type(exc.__cause__ or exc).__name__}")
+        else:
+            print(f"      [WARMUP] streaming Ollama warmup={'ok' if warmed else 'skipped'}")
+    if not cfg.stream_tts_warmup:
         return
     warmup = getattr(runtime, "warmup_tts", None)
     if not callable(warmup):

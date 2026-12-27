@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import wave
+from operator import mul
 from pathlib import Path
 from statistics import fmean, pstdev
 from typing import Sequence
@@ -99,9 +100,11 @@ def _normalized_autocorrelation(
 ) -> float:
     left = samples[:-lag]
     right = samples[lag:]
-    numerator = sum(a * b for a, b in zip(left, right))
-    left_energy = sum(value * value for value in left)
-    right_energy = sum(value * value for value in right)
+    # Preserve the exact summation and tie-breaking of the original float
+    # correlation, including frames with several nearly identical harmonics.
+    numerator = sum(map(mul, left, right))
+    left_energy = sum(map(mul, left, left))
+    right_energy = sum(map(mul, right, right))
     denominator = math.sqrt(left_energy * right_energy)
     if denominator <= 1e-12:
         return 0.0
@@ -120,7 +123,7 @@ def _estimate_frame_f0(frame: Sequence[int], sample_rate: int) -> float | None:
 
     mean = fmean(reduced)
     centered = [float(value) - mean for value in reduced]
-    if sum(value * value for value in centered) <= 1e-9:
+    if sum(map(mul, centered, centered)) <= 1e-9:
         return None
 
     minimum_lag = max(1, int(reduced_rate / MAX_F0_HZ))
@@ -162,10 +165,10 @@ def _estimate_f0_values(
     activity_threshold: float,
 ) -> tuple[list[float], int]:
     frame_samples = max(1, round(sample_rate * F0_FRAME_MS / 1000))
-    frames = [
+    frames = (
         samples[start : start + frame_samples]
         for start in range(0, len(samples), frame_samples)
-    ]
+    )
     active_frames = [frame for frame in frames if _rms(frame) >= activity_threshold]
     selected = _evenly_limit(active_frames, MAX_F0_FRAMES)
     estimates = [

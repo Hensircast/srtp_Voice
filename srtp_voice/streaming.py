@@ -75,6 +75,7 @@ class StreamEventType(str, Enum):
     LLM_DIAGNOSTICS = "llm_diagnostics"
     SENTENCE_READY = "sentence_ready"
     TTS_STARTED = "tts_started"
+    FIRST_AUDIO_BYTE = "first_audio_byte"
     AUDIO_CHUNK_READY = "audio_chunk_ready"
     PLAYBACK_STARTED = "playback_started"
     PLAYBACK_FINISHED = "playback_finished"
@@ -172,6 +173,7 @@ _TIMING_MARKS = {
     StreamEventType.LLM_TOKEN: "llm_first_token",
     StreamEventType.SENTENCE_READY: "first_sentence_ready",
     StreamEventType.TTS_STARTED: "tts_started",
+    StreamEventType.FIRST_AUDIO_BYTE: "first_audio_byte",
     StreamEventType.AUDIO_CHUNK_READY: "first_audio_chunk_ready",
     StreamEventType.PLAYBACK_STARTED: "playback_started",
     StreamEventType.PLAYBACK_FINISHED: "playback_finished",
@@ -192,6 +194,7 @@ _LATENCY_INTERVALS = (
     ("llm_first_token_ms", "llm_request_started", "llm_first_token"),
     ("first_sentence_ms", "llm_request_started", "first_sentence_ready"),
     ("tts_first_chunk_ms", "first_sentence_ready", "first_audio_chunk_ready"),
+    ("tts_first_byte_ms", "first_sentence_ready", "first_audio_byte"),
     ("time_to_first_token_ms", "turn_started", "llm_first_token"),
     ("time_to_first_sentence_ms", "turn_started", "first_sentence_ready"),
     ("time_to_first_audio_ms", "turn_started", "first_audio_chunk_ready"),

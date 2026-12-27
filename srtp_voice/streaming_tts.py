@@ -3,13 +3,14 @@ from __future__ import annotations
 import queue
 import tempfile
 import threading
+from contextlib import closing
 from time import monotonic
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Protocol
+from typing import Any, Callable, Dict, Iterable, Protocol
 
-from .audio_io import read_wav_frames
+from .audio_io import read_wav_frames, write_pcm16_wav
 from .lip_sync import build_energy_lip_sync, generate_lip_sync_from_pcm16
 from .utils import require_int
 from .streaming import AudioChunk, TextChunk, is_speakable_text
@@ -25,6 +26,7 @@ class CancellableWavPlayer:
 
     def __init__(self) -> None:
         self._sounddevice: Any | None = None
+        self._pcm_stream: Any | None = None
         self._stop_requested = False
         self._lock = threading.Lock()
 
@@ -52,8 +54,61 @@ class CancellableWavPlayer:
             with self._lock:
                 self._sounddevice = None
 
+    def play_pcm16(self, pcm16: bytes, sample_rate: int, channels: int = 1, *, on_started=None) -> bool:
+        """Send interleaved samples straight to PortAudio, in interruptible blocks."""
+        require_int(channels, "channels", positive=True)
+        require_int(sample_rate, "sample_rate", positive=True)
+        if not pcm16 or len(pcm16) % (channels * 2):
+            raise ValueError("PCM16 requires complete, nonempty frames")
+        size = max(1, sample_rate // 50) * channels * 2
+        view = memoryview(pcm16)
+        blocks = (view[i:i + size] for i in range(0, len(view), size))
+        return self.play_blocks(blocks, sample_rate, channels, on_started=on_started)
+
+    def play_blocks(self, blocks: Iterable, sample_rate: int, channels: int, *, on_started=None) -> bool:
+        try:
+            import sounddevice
+        except ImportError:
+            print("      playback dependencies not installed; audio will be saved")
+            return False
+        with self._lock:
+            if self._stop_requested:
+                self._stop_requested = False
+                return False
+        with sounddevice.RawOutputStream(
+            samplerate=sample_rate, channels=channels, dtype="int16", latency="low",
+        ) as stream:
+            with self._lock:
+                if self._stop_requested:
+                    self._stop_requested = False
+                    return False
+                self._pcm_stream = stream
+            try:
+                for block in blocks:
+                    if self._stop_requested:
+                        return False
+                    try:
+                        stream.write(block)
+                    except Exception:
+                        if self._stop_requested:
+                            return False
+                        raise
+                    if self._stop_requested:
+                        return False
+                    if on_started is not None:
+                        on_started()
+                        on_started = None
+                return not self._stop_requested
+            finally:
+                with self._lock:
+                    self._pcm_stream = None
+
     def stop(self) -> None:
         with self._lock:
+            if self._pcm_stream is not None:
+                self._stop_requested = True
+                self._pcm_stream.abort()
+                return
             sounddevice = self._sounddevice
             if sounddevice is None:
                 self._stop_requested = True
@@ -73,6 +128,16 @@ class SynthesizedSpeechChunk:
     audio: AudioChunk
     lip_sync: Dict[str, Any]
     wav_path: Path
+
+
+@dataclass(frozen=True)
+class _LivePlayback:
+    """References to one sentence's PCM while its final archive is being built."""
+    turn_id: str
+    sequence: int
+    wav_path: Path
+    sample_rate: int
+    blocks: queue.SimpleQueue
 
 
 @dataclass(frozen=True)
@@ -132,16 +197,21 @@ class IncrementalTTSPlayer:
         playback_enabled: bool = True,
         lip_sync_builder: Callable[[Path], Dict[str, Any]] = build_energy_lip_sync,
         on_audio_ready: Callable[[SynthesizedSpeechChunk], None] | None = None,
-        on_playback_started: Callable[[SynthesizedSpeechChunk], None] | None = None,
-        on_playback_finished: Callable[[SynthesizedSpeechChunk], None] | None = None,
+        on_first_audio_byte: Callable[[TextChunk, int], None] | None = None,
+        on_playback_started: Callable[[SynthesizedSpeechChunk | _LivePlayback], None] | None = None,
+        on_playback_finished: Callable[[SynthesizedSpeechChunk | _LivePlayback], None] | None = None,
         on_error: Callable[[StreamingTTSFailure], None] | None = None,
     ) -> None:
         require_int(queue_maxsize, "queue_maxsize", positive=True)
         self.synthesizer = synthesizer
-        self.player = player or CancellableWavPlayer()
+        self._default_player = player is None
+        self.player = CancellableWavPlayer() if player is None else player
+        self._raw_stream = None
+        self._raw_turn_id = None
         self.playback_enabled = playback_enabled
         self.lip_sync_builder = lip_sync_builder
         self.on_audio_ready = on_audio_ready
+        self.on_first_audio_byte = on_first_audio_byte
         self.on_playback_started = on_playback_started
         self.on_playback_finished = on_playback_finished
         self.on_error = on_error
@@ -247,13 +317,18 @@ class IncrementalTTSPlayer:
             )
             if callable(stop):
                 self._player_stop_calls_in_progress += 1
-        if callable(stop):
-            try:
-                stop()
-            finally:
-                with self._player_stop_condition:
-                    self._player_stop_calls_in_progress -= 1
-                    self._player_stop_condition.notify_all()
+            raw = self._raw_stream if self._raw_turn_id == turn_id else None
+        try:
+            if raw is not None:
+                raw.cancel()
+        finally:
+            if callable(stop):
+                try:
+                    stop()
+                finally:
+                    with self._player_stop_condition:
+                        self._player_stop_calls_in_progress -= 1
+                        self._player_stop_condition.notify_all()
 
     def join(self) -> None:
         """Wait for real work: both queues drained and callbacks returned."""
@@ -273,6 +348,10 @@ class IncrementalTTSPlayer:
                 active_turn = self._active_turn_id
             if not drain or synth is None:
                 self._close_event.set()
+                with self._lock:
+                    raw = self._raw_stream
+                if raw is not None:
+                    raw.cancel()
                 self._drain_queue(self._queue)
                 self._drain_queue(self._prepared)
                 if active_turn is not None:
@@ -335,6 +414,30 @@ class IncrementalTTSPlayer:
         finally:
             self._synth_done.set()
 
+    def _raw_blocks(self, chunk):
+        with closing(self.synthesizer.synthesize_raw_stream(chunk.text)) as stream:
+            with self._lock:
+                if self._close_event.is_set() or chunk.turn_id in self._cancelled_turns:
+                    return
+                self._raw_stream, self._raw_turn_id = stream, chunk.turn_id
+            try:
+                for block in stream:
+                    if self._is_cancelled(chunk.turn_id) or self._close_event.is_set():
+                        return
+                    yield block
+            finally:
+                with self._lock:
+                    self._raw_stream = self._raw_turn_id = None
+
+    def _enqueue_prepared(self, item) -> bool:
+        while not self._close_event.is_set() and not self._is_cancelled(item.turn_id):
+            try:
+                self._prepared.put(item, timeout=self._POLL)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def _synthesize(self, chunk: TextChunk) -> None:
         if self._is_cancelled(chunk.turn_id):
             return
@@ -346,13 +449,46 @@ class IncrementalTTSPlayer:
             if self._close_event.is_set() or self._is_cancelled(chunk.turn_id):
                 return
         transferred = False
+        live = None
         try:
             if self._close_event.is_set() or self._is_cancelled(chunk.turn_id):
                 return
-            self.synthesizer.synthesize(chunk.text, wav_path)
-            if self._is_cancelled(chunk.turn_id) or self._close_event.is_set():
-                return
-            audio = _read_audio_chunk(wav_path, turn_id=chunk.turn_id, sequence=chunk.sequence_id)
+            supports = getattr(self.synthesizer, "supports_streaming", None)
+            if (callable(getattr(self.synthesizer, "synthesize_raw_stream", None))
+                    and callable(supports) and supports() is True):
+                parts = []
+                rate = None
+                with closing(self._raw_blocks(chunk)) as stream:
+                    for block in stream:
+                        if not block.pcm16 or len(block.pcm16) % 2 or block.channels != 1:
+                            raise ValueError("raw Piper requires complete mono PCM16 frames")
+                        if rate is None:
+                            rate = block.sample_rate
+                            if self.on_first_audio_byte is not None and chunk.sequence_id == 0:
+                                self.on_first_audio_byte(chunk, len(block.pcm16))
+                            if self._default_player and self.playback_enabled:
+                                live = _LivePlayback(chunk.turn_id, chunk.sequence_id, wav_path,
+                                                     rate, queue.SimpleQueue())
+                                transferred = self._enqueue_prepared(live)
+                                if not transferred:
+                                    return
+                        if block.sample_rate != rate:
+                            raise ValueError("raw Piper changed sample rate within a sentence")
+                        parts.append(block.pcm16)
+                        if live is not None:
+                            live.blocks.put(block.pcm16)
+                if self._is_cancelled(chunk.turn_id) or self._close_event.is_set():
+                    return
+                if not parts:
+                    raise ValueError("raw Piper produced no audio")
+                audio = AudioChunk(b"".join(parts), rate, turn_id=chunk.turn_id, sequence_id=chunk.sequence_id)
+                if not self._default_player or self.lip_sync_builder is not build_energy_lip_sync:
+                    write_pcm16_wav(wav_path, audio.pcm16, rate)
+            else:
+                self.synthesizer.synthesize(chunk.text, wav_path)
+                if self._is_cancelled(chunk.turn_id) or self._close_event.is_set():
+                    return
+                audio = _read_audio_chunk(wav_path, turn_id=chunk.turn_id, sequence=chunk.sequence_id)
             if self.lip_sync_builder is build_energy_lip_sync:
                 lips = generate_lip_sync_from_pcm16(audio.pcm16, audio.sample_rate, audio.channels)
             else:
@@ -364,16 +500,14 @@ class IncrementalTTSPlayer:
             )
             if self.on_audio_ready is not None:
                 self.on_audio_ready(result)
-            while not self._close_event.is_set() and not self._is_cancelled(chunk.turn_id):
-                try:
-                    self._prepared.put(result, block=True, timeout=self._POLL)
-                    transferred = True
-                    return
-                except queue.Full:
-                    continue
+            if not transferred:
+                transferred = self._enqueue_prepared(result)
         except Exception as exc:
-            self._report_failure(chunk.turn_id, chunk.sequence_id, exc)
+            if not self._is_cancelled(chunk.turn_id) and not self._close_event.is_set():
+                self._report_failure(chunk.turn_id, chunk.sequence_id, exc)
         finally:
+            if live is not None:
+                live.blocks.put(None)
             if not transferred:
                 self._unlink(wav_path)
                 self._synthesis_slot.release()
@@ -392,7 +526,7 @@ class IncrementalTTSPlayer:
                 # Work is reported done only after every callback returned.
                 self._prepared.task_done()
 
-    def _play(self, result: SynthesizedSpeechChunk) -> None:
+    def _play(self, result: SynthesizedSpeechChunk | _LivePlayback) -> None:
         with self._lock:
             cancelled = (
                 not self.playback_enabled or self._close_event.is_set()
@@ -407,10 +541,24 @@ class IncrementalTTSPlayer:
         # Playback starts now: allow exactly one more sentence to be prepared
         # while this one plays (the prepared queue still serializes the rest).
         self._synthesis_slot.release()
-        try:
+
+        def started():
             if self.on_playback_started is not None:
                 self.on_playback_started(result)
-            self.player(result.wav_path)
+
+        try:
+            if isinstance(result, _LivePlayback):
+                if not self.player.play_blocks(
+                    iter(result.blocks.get, None), result.sample_rate, 1, on_started=started
+                ):
+                    return
+            elif self._default_player:
+                audio = result.audio
+                if not self.player.play_pcm16(audio.pcm16, audio.sample_rate, audio.channels, on_started=started):
+                    return
+            else:
+                started()
+                self.player(result.wav_path)
             if (
                 not self._is_cancelled(result.turn_id)
                 and not self._close_event.is_set()
@@ -454,7 +602,7 @@ class IncrementalTTSPlayer:
                 item = target.get_nowait()
             except queue.Empty:
                 return
-            if isinstance(item, SynthesizedSpeechChunk):
+            if isinstance(item, (SynthesizedSpeechChunk, _LivePlayback)):
                 self._unlink(item.wav_path)
                 self._synthesis_slot.release()
             target.task_done()

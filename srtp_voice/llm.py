@@ -174,6 +174,58 @@ def _require_requests():
     return requests
 
 
+def _content_reader(response, size):
+    """Accommodate positional-only and argument-free transport adapters."""
+    try:
+        return response.iter_content(chunk_size=size)
+    except TypeError:
+        try:
+            return response.iter_content(size)
+        except TypeError:
+            return response.iter_content()
+
+
+def _response_bytes(response: Any) -> Iterator[bytes]:
+    """Read complete HTTP chunks, never wait for a fixed buffer or an entire body."""
+    raw = getattr(response, "raw", None)
+    chunked = getattr(raw, "chunked", False) or "chunked" in (
+        getattr(response, "headers", {}).get("Transfer-Encoding", "").lower()
+    )
+    if not chunked and callable(getattr(raw, "read1", None)):
+        # iter_content(None) waits for EOF on a non-chunked body.
+        from urllib3.exceptions import HTTPError
+
+        try:
+            while data := raw.read1(65536, decode_content=True):
+                yield data
+        except (HTTPError, OSError) as exc:
+            raise LLMResponseError("Ollama text stream was interrupted.") from exc
+        return
+
+    # Unknown framing (including legacy adapters) needs a one-byte read.
+    # A generator may reject its argument only on next(). Never retry after
+    # consuming any bytes, and always close the selected iterator.
+    sizes = (None, 1) if chunked else (1, None)
+    for size in sizes:
+        reader = None
+        try:
+            try:
+                reader = iter(_content_reader(response, size))
+                first = next(reader)
+            except StopIteration:
+                return
+            except (AssertionError, TypeError, ValueError):
+                if size == sizes[-1]:
+                    raise
+                continue
+            yield first
+            for block in reader:
+                yield block
+            return
+        finally:
+            _close_quietly(reader)
+
+
 def _iter_ndjson_objects(chunks: Iterable[bytes]) -> Iterator[Dict[str, Any]]:
     """Incrementally decode UTF-8 bytes and parse one JSON object per line."""
 
@@ -278,6 +330,8 @@ class StrategyGenerator:
         self._http_client: _PooledHTTPClient | None = None
         self._http_busy = False
         self._http_closed = False
+        self._catalogue_ok: tuple[tuple[str, str], float] | None = None
+        self._catalogue_revision = 0
 
     def enable_http_reuse(self) -> bool:
         """Allow one lazily created pooled session for streaming requests."""
@@ -340,6 +394,43 @@ class StrategyGenerator:
                 self._http_client = None
         if resource is not None:
             _close_quietly(resource._session)
+
+    def warmup(self) -> bool:
+        """An empty Ollama chat loads the model without sending conversation text."""
+        if self.cfg.llm_backend.lower() != "ollama":
+            return False
+        req, leased = self._acquire_http_client()
+        try:
+            payload = self._ollama_payload([], stream=False)
+            with self._post_chat(
+                req, self.cfg.llm_ollama_chat_url, payload, "Ollama", native=True,
+                timeout=max(0.1, min(5.0, self.cfg.llm_timeout_seconds)),
+            ) as response:
+                body = response.json()
+                if not isinstance(body, dict) or body.get("error") or body.get("done") is not True:
+                    raise LLMResponseError("Ollama did not confirm model warmup.")
+            return True
+        finally:
+            self._release_http_client(leased)
+
+    def _stream_precheck(self, req, leased):
+        ttl = self.cfg.stream_llm_precheck_ttl_seconds
+        key = (self.cfg.llm_ollama_base_url.rstrip("/"), self.cfg.llm_model)
+        with self._http_lock:
+            cached = self._catalogue_ok
+            if ttl > 0 and cached and cached[0] == key and monotonic() - cached[1] < ttl:
+                return
+            self._catalogue_ok = None
+            revision = self._catalogue_revision
+        if leased:
+            self._check_ollama(req)
+        else:
+            self._check_ollama()  # legacy no-argument hook
+        if ttl > 0:
+            with self._http_lock:
+                # A concurrent chat failure invalidates in-flight checks too.
+                if revision == self._catalogue_revision:
+                    self._catalogue_ok = key, monotonic()
 
     def generate(self, user_text: str, emotion: EmotionResult, history: List[Dict[str, Any]]) -> StrategyResult:
         backend = self.cfg.llm_backend.lower()
@@ -433,14 +524,7 @@ class StrategyGenerator:
             req, leased = self._acquire_http_client()
             try:
                 if self._uses_standard_ollama_chat_url():
-                    # The catalogue precheck runs while this stream owns the
-                    # lease, so it uses this request client as well.
-                    if leased:
-                        self._check_ollama(req)
-                    else:
-                        # Preserve the legacy no-argument precheck hook for
-                        # direct callers and their existing test adapters.
-                        self._check_ollama()
+                    self._stream_precheck(req, leased)
 
                 def validated(prompt):
                     tokens = self._request_ollama_text_stream(req, prompt, server_requests)
@@ -537,14 +621,14 @@ class StrategyGenerator:
         )
 
     @contextmanager
-    def _post_chat(self, req, url, payload, runtime, *, native=False, stream=False):
+    def _post_chat(self, req, url, payload, runtime, *, native=False, stream=False, timeout=None):
         """Own the response through parsing/iteration, including failed status checks."""
         response = None
         label = f"{runtime} streaming" if stream else runtime
         try:
             try:
                 options = {"stream": True} if stream else {}
-                response = req.post(url, json=payload, timeout=self.cfg.llm_timeout_seconds, **options)
+                response = req.post(url, json=payload, timeout=timeout or self.cfg.llm_timeout_seconds, **options)
                 response.raise_for_status()
             except req.Timeout as exc:
                 hint = "" if stream else " Check the local model runtime."
@@ -552,7 +636,7 @@ class StrategyGenerator:
             except req.HTTPError as exc:
                 if response is None:
                     response = exc.response
-                status = exc.response.status_code if exc.response is not None else "unknown"
+                status = getattr(response, "status_code", "unknown")
                 hint = "" if stream else " Check the loaded model and local server."
                 # OpenAI-compatible endpoints must never expose response text.
                 if native and exc.response is not None:
@@ -565,11 +649,17 @@ class StrategyGenerator:
             except req.RequestException as exc:
                 raise RuntimeError(f"Cannot connect to {runtime} at {url}.") from exc
             yield response
+        except Exception:
+            if native:
+                with self._http_lock:
+                    self._catalogue_ok = None
+                    self._catalogue_revision += 1
+            raise
         finally:
             _close_quietly(response)
 
     def _ollama_payload(self, messages, *, stream):
-        return {
+        payload = {
             "model": self.cfg.llm_model,
             "messages": messages,
             "stream": stream,
@@ -579,6 +669,11 @@ class StrategyGenerator:
                 "num_ctx": self.cfg.llm_context_tokens,
             },
         }
+        if self.cfg.llm_ollama_keep_alive is not None:
+            payload["keep_alive"] = self.cfg.llm_ollama_keep_alive
+        if self.cfg.llm_ollama_think is not None:
+            payload["think"] = self.cfg.llm_ollama_think
+        return payload
 
     def _request_ollama_content(
         self,
@@ -633,7 +728,7 @@ class StrategyGenerator:
             req, self.cfg.llm_ollama_chat_url, payload, "Ollama", native=True, stream=True
         ) as response:
             try:
-                bodies = response.iter_content(chunk_size=1)
+                bodies = _response_bytes(response)
                 for body in _iter_ndjson_objects(bodies):
                     error = body.get("error")
                     if error:
@@ -682,18 +777,25 @@ class StrategyGenerator:
         buffered: List[str] = []
         safe_to_emit = _is_explicit_repeat_request(user_text)
         normalized_user = _normalize_echo_text(user_text)
+        position = 0
+        prefix_matches = True
         token_iterator = iter(tokens)
         try:
             for token in token_iterator:
+                if safe_to_emit:
+                    yield token
+                    continue
                 buffered.append(token)
-                if not safe_to_emit:
-                    candidate = "".join(buffered)
-                    normalized_candidate = "".join(candidate.strip().casefold().split())
-                    without_trailing = normalized_candidate.rstrip(_ECHO_TRAILING_PUNCTUATION)
-                    safe_to_emit = not (
-                        not without_trailing
-                        or normalized_user.startswith(without_trailing)
-                    )
+                # Trailing punctuation is ignored until a non-punctuation
+                # character makes it internal. Remember a mismatch meanwhile.
+                for char in token.casefold():
+                    if char.isspace():
+                        continue
+                    prefix_matches = prefix_matches and normalized_user.startswith(char, position)
+                    position += 1
+                    if not prefix_matches and char not in _ECHO_TRAILING_PUNCTUATION:
+                        safe_to_emit = True
+                        break
                 if safe_to_emit:
                     yield "".join(buffered)
                     buffered.clear()

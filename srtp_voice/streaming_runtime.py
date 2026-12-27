@@ -269,6 +269,7 @@ class StreamingResponseRuntime:
                 player=player,
                 playback_enabled=playback_enabled,
                 on_audio_ready=self._on_audio_ready,
+                on_first_audio_byte=self._on_first_audio_byte,
                 on_playback_started=self._on_playback_started,
                 on_playback_finished=self._on_playback_finished,
                 on_error=self._on_tts_error,
@@ -574,6 +575,13 @@ class StreamingResponseRuntime:
     def tts_backpressure_events(self) -> int:
         return self._tts_worker.backpressure_events
 
+    def warmup_llm(self) -> bool:
+        with self._shutdown_lock:
+            if self._closed or self.controller.active_turn_id is not None:
+                raise RuntimeError("LLM warmup requires an open, idle runtime")
+            warmup = getattr(self.generator, "warmup", None)
+            return bool(warmup()) if callable(warmup) else False
+
     def warmup_tts(self) -> bool:
         """Warm the owned Piper session once, before the first Listening turn.
 
@@ -647,6 +655,12 @@ class StreamingResponseRuntime:
                 self._audio_by_turn.pop(turn_id, None)
                 self._lip_sync_by_turn.pop(turn_id, None)
 
+    def _on_first_audio_byte(self, chunk: TextChunk, size: int) -> None:
+        self.controller.emit(
+            chunk.turn_id, StreamEventType.FIRST_AUDIO_BYTE,
+            {"chunk_sequence": chunk.sequence_id, "pcm_bytes": size},
+        )
+
     def _on_audio_ready(self, result: SynthesizedSpeechChunk) -> None:
         event = self.controller.emit(
             result.turn_id,
@@ -695,6 +709,33 @@ class StreamingResponseRuntime:
         return audio, lip_sync
 
 
+def capture_with_ser(cfg, asr, runtime, handle, output_wav, ser, **kwargs) -> tuple[str, Future | None]:
+    """Overlap only the lightweight predictor. Smoothing stays on the turn thread."""
+    if not cfg.stream_parallel_ser or cfg.ser_backend.strip().lower() != "heuristic":
+        return capture_streaming_microphone(cfg, asr, runtime, handle, output_wav, **kwargs), None
+
+    pending = None
+    previous = getattr(ser, "last_fused_result", None)
+    accepted = False
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="srtp-streaming-ser") as worker:
+            def start_prediction():
+                nonlocal pending
+                pending = worker.submit(ser.predict, output_wav)
+
+            text = capture_streaming_microphone(
+                cfg, asr, runtime, handle, output_wav, before_finalize=start_prediction, **kwargs
+            )
+        # The worker has exited, including on empty ASR and decoding errors.
+        # Defer SER exceptions to the normal Thinking stage.
+        StreamingResponseRuntime._raise_if_cancelled(handle)
+        accepted = bool(text.strip())
+        return text, pending if accepted else None
+    finally:
+        if not accepted and pending is not None and hasattr(ser, "last_fused_result"):
+            ser.last_fused_result = previous
+
+
 def capture_streaming_microphone(
     cfg: AppConfig,
     asr: ASRAdapter,
@@ -703,6 +744,7 @@ def capture_streaming_microphone(
     output_wav: Path,
     *,
     sounddevice_module: Any | None = None,
+    before_finalize: Callable[[], None] | None = None,
 ) -> str:
     """Capture one VAD-delimited utterance and return only its final ASR text."""
 
@@ -787,7 +829,11 @@ def capture_streaming_microphone(
     if not completed_pcm16:
         raise NoSpeechDetectedError("流式 VAD 未检测到有效语音")
     write_pcm16_wav(output_wav, completed_pcm16, sample_rate=cfg.sample_rate)
+    StreamingResponseRuntime._raise_if_cancelled(handle)
+    if before_finalize is not None:
+        before_finalize()
     final = asr_session.finalize(completed_pcm16)
+    StreamingResponseRuntime._raise_if_cancelled(handle)
     if final is None:  # pragma: no cover - one finalize call in this workflow
         raise RuntimeError("Streaming ASR did not produce a final result")
     runtime.emit(

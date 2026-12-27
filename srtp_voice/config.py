@@ -180,6 +180,14 @@ class AppConfig:
     emotion_decay_half_life_seconds: float = 120.0
     emotion_max_step: float = 0.25
 
+    # Appended to preserve existing positional construction.
+    stream_llm_precheck_ttl_seconds: float = 0.0
+    llm_ollama_keep_alive: str | None = None
+    llm_ollama_think: bool | None = None
+    stream_llm_warmup: bool = False
+    stream_parallel_ser: bool = True
+    tts_piper_raw_stream: bool = False
+
     @classmethod
     def from_env(cls) -> "AppConfig":
         if load_dotenv is not None:
@@ -246,6 +254,17 @@ class AppConfig:
             asr_condition_on_previous_text=env_bool("ASR_CONDITION_ON_PREVIOUS_TEXT", False),
             stream_asr_in_memory=env_bool("STREAM_ASR_IN_MEMORY", True),
             stream_llm_reuse_http=env_bool("STREAM_LLM_REUSE_HTTP", True),
+            stream_llm_precheck_ttl_seconds=env_bounded_float(
+                "STREAM_LLM_PRECHECK_TTL_SECONDS", 0.0, 0.0, 86400.0
+            ),
+            llm_ollama_keep_alive=env_text("LLM_OLLAMA_KEEP_ALIVE"),
+            llm_ollama_think=(
+                _strict_bool("LLM_OLLAMA_THINK", False, "must be a boolean")
+                if "LLM_OLLAMA_THINK" in os.environ else None
+            ),
+            stream_llm_warmup=_strict_bool("STREAM_LLM_WARMUP", False, "must be a boolean"),
+            stream_parallel_ser=_strict_bool("STREAM_PARALLEL_SER", True, "must be a boolean"),
+            tts_piper_raw_stream=_strict_bool("TTS_PIPER_RAW_STREAM", False, "must be a boolean"),
             stream_audio_queue_size=env_bounded_int("STREAM_AUDIO_QUEUE_SIZE", 32, 1, 4096),
             stream_tts_queue_size=env_bounded_int("STREAM_TTS_QUEUE_SIZE", 4, 1, 256),
             stream_sentence_min_chars=env_bounded_int("STREAM_SENTENCE_MIN_CHARS", 12, 1, 1000),
